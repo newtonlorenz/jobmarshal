@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import queue
+from . import inventory, queue
 
 
 def github(repository, workflow, limit):
@@ -34,18 +34,28 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("/etc/jobharbour/config.json"))
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobharbour"))
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("request", "resolve"):
+    for name in ("request", "resolve", "pause", "resume"):
         command = commands.add_parser(name)
         command.add_argument("unit")
-    for name in ("tick", "report", "check"):
+    for name in ("tick", "report", "check", "inventory"):
         commands.add_parser(name)
     ci = commands.add_parser("github", help="read recent workflow runs with the operator's GitHub CLI")
     ci.add_argument("repository")
     ci.add_argument("--workflow")
     ci.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=30)
+    ui = commands.add_parser("dashboard", help="open a private, live job dashboard")
+    ui.add_argument("--host", action="append", default=[], metavar="SSH_ALIAS")
+    ui.add_argument("--manage", action="store_true", help="allow queue, pause and resume actions")
+    ui.add_argument("--github", metavar="OWNER/REPO", help="include recent Actions runs using local gh")
+    ui.add_argument("--workflow", help="limit Actions runs to one workflow")
+    ui.add_argument("--port", type=int, default=0, help="local loopback port (default: choose an unused port)")
     args = parser.parse_args()
     now = int(time.time())
     try:
+        if args.command == "dashboard":
+            from .dashboard import serve
+            serve(args, github)
+            return 0
         if args.command == "github":
             result = github(args.repository, args.workflow, args.limit)
         else:
@@ -55,6 +65,10 @@ def main():
             elif args.command in {"request", "resolve"}:
                 result = queue.request(args.state_dir, config["jobs"], args.unit, now,
                                        resolve=args.command == "resolve")
+            elif args.command in {"pause", "resume"}:
+                result = queue.set_paused(args.state_dir, config["jobs"], args.unit, args.command == "pause")
+            elif args.command == "inventory":
+                result = inventory.collect(args.state_dir, config, now)
             elif args.command == "tick":
                 result = queue.tick(args.state_dir, config, now)
             else:

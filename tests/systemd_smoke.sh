@@ -68,6 +68,7 @@ for attempt in 1 2 3 4 5; do
     run tick > "$work/result.json"
     if python3 -c 'import json,sys; sys.exit(next(iter(json.load(sys.stdin).values()))["state"] != "succeeded")' < "$work/result.json"; then
         test -f "$work/ran"
+        run inventory | python3 -c 'import json,sys; jobs=json.load(sys.stdin)["jobs"]; assert any(job["unit"] == "jobharbour-smoke.service" and job["managed"] and job["timers"] for job in jobs)'
         exit 0
     fi
     sleep 1

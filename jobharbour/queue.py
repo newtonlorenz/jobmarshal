@@ -116,11 +116,26 @@ def request(directory, jobs, unit, now, resolve=False):
         row = state.get(unit)
         if resolve and (not row or row["state"] != "uncertain"):
             raise ValueError(f"service has no uncertain dispatch: {unit}")
-        if row and row["state"] not in TERMINAL and not resolve:
+        if row and row["state"] not in TERMINAL | {"idle"} and not resolve:
             return row
         state[unit] = {"state": "queued", "requested_at": now, "attempts": 0}
+        if row and row.get("paused"):
+            state[unit]["paused"] = True
         save(path, state)
         return state[unit]
+
+
+def set_paused(directory, jobs, unit, paused):
+    if unit not in jobs:
+        raise ValueError(f"service is not managed: {unit}")
+    with locked(directory) as (path, state):
+        row = state.setdefault(unit, {"state": "idle"})
+        if paused:
+            row["paused"] = True
+        else:
+            row.pop("paused", None)
+        save(path, state)
+        return row
 
 
 def sample(config, backend):
@@ -198,6 +213,8 @@ def tick(directory, config, now, backend=systemd):
         for unit, job in jobs.items():
             row = state.get(unit)
             if not row or row["state"] not in {"queued", "retry_wait"}:
+                continue
+            if row.get("paused"):
                 continue
             if row.get("retry_at", 0) > now:
                 continue

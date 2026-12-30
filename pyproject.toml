@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jobharbour"
-version = "0.1.1"
+version = "0.2.0"
 description = "Host-aware admission for jobs that already run under systemd"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,3 +16,6 @@ jobharbour = "jobharbour.__main__:main"
 
 [tool.setuptools]
 packages = ["jobharbour"]
+
+[tool.setuptools.package-data]
+jobharbour = ["web/*"]

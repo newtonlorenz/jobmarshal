@@ -94,3 +94,36 @@ python3 -m unittest discover -s tests -v
 ./build.sh /tmp/jobharbour.pyz
 /tmp/jobharbour.pyz --config examples/config.json check
 ```
+
+## Dashboard
+
+Run Jobharbour on your workstation and open the private loopback URL it prints.
+
+```sh
+jobharbour dashboard --host build-worker --host production --github OWNER/REPO
+jobharbour dashboard --host build-worker --manage
+```
+
+The dashboard uses SSH aliases already configured for your account. Each remote
+Linux host needs the current Jobharbour executable at
+`/usr/local/bin/jobharbour`, systemd with JSON timer reporting, and existing
+non-interactive sudo access to the Jobharbour subcommands you use. GitHub Actions
+uses the workstation's existing `gh` login. Omit `--host` to read the local
+Linux systemd manager and the local Jobharbour policy.
+
+The inventory combines systemd's installed service timers, running and failed
+services, and the jobs in the Jobharbour policy. It shows descriptions,
+calendar and interval rules, triggers and queue decisions. GitHub Actions
+runs are read-only. An elapsed timer indicates that a request or job was
+triggered. Jobharbour reports the managed service's run result separately.
+
+Management is opt-in. The dashboard can queue a managed service, pause future
+starts and resume automatic admission. New timer requests still coalesce
+while paused. An uncertain dispatch can be requeued explicitly after
+inspection. Running jobs finish under systemd. The same controls are available
+through `jobharbour pause UNIT`, `jobharbour resume UNIT` and the existing
+`request` and `resolve` commands.
+
+Keep the printed link private. The dashboard binds to loopback and exchanges
+the link for a browser session. Keep the listener on the operator's machine
+and use SSH for remote hosts.

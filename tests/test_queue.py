@@ -157,6 +157,21 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(rows[AUDIT]["state"], "uncertain")
         self.assertEqual(rows[BACKUP]["state"], "starting")
 
+    def test_pause_survives_new_requests_and_does_not_interrupt_a_run(self):
+        queue.set_paused(self.directory, self.config["jobs"], AUDIT, True)
+        self.assertTrue(self.request(AUDIT)["paused"])
+        self.assertEqual(self.tick(100)[AUDIT]["state"], "queued")
+        self.assertEqual(self.host.starts, [])
+        queue.set_paused(self.directory, self.config["jobs"], AUDIT, False)
+        self.tick(110)
+        queue.set_paused(self.directory, self.config["jobs"], AUDIT, True)
+        self.assertEqual(self.tick(111)[AUDIT]["state"], "running")
+        self.host.finish(AUDIT)
+        self.assertEqual(self.tick(120)[AUDIT]["state"], "succeeded")
+        self.assertTrue(self.request(AUDIT, now=121)["paused"])
+        self.tick(130)
+        self.assertEqual(self.host.starts, [AUDIT])
+
     def test_report_lists_unmanaged_units_without_starting_them(self):
         self.host.data[IMPORT]["NRestarts"] = "4"
         snapshot = queue.report(self.directory, self.config, 100, self.host)

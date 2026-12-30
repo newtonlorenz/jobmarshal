@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jobharbour · Jobs</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>Jobharbour</div>
+    <div class="session"><span id="access"></span><button id="refresh" type="button">Refresh</button></div>
+  </header>
+  <main>
+    <div class="title"><h1>Jobs</h1><p id="freshness" role="status">Connecting to hosts…</p></div>
+    <section class="summary" aria-label="Job counts">
+      <div><span>Running</span><strong id="running">—</strong></div>
+      <div><span>Waiting</span><strong id="waiting">—</strong></div>
+      <div><span>Needs attention</span><strong id="attention">—</strong></div>
+      <div><span>Scheduled</span><strong id="scheduled">—</strong></div>
+    </section>
+    <div class="workspace">
+      <section class="jobs" aria-labelledby="job-list-heading">
+        <div class="panel-top"><h2 id="job-list-heading">Job inventory</h2><span id="result-count"></span></div>
+        <div class="filters">
+          <label><span class="sr">Search jobs</span><input id="query" type="search" placeholder="Search jobs"></label>
+          <label><span class="sr">Host</span><select id="host"><option value="">All hosts</option></select></label>
+          <label><span class="sr">Job state</span><select id="filter">
+            <option value="">All states</option><option value="managed">Managed</option>
+            <option value="running">Running</option><option value="waiting">Waiting</option>
+            <option value="attention">Needs attention</option><option value="scheduled">Scheduled</option>
+          </select></label>
+        </div>
+        <div id="host-errors" class="notices"></div>
+        <div class="table-wrap">
+          <table><thead><tr><th scope="col">Job</th><th scope="col">State</th><th scope="col">Next trigger</th></tr></thead>
+          <tbody id="rows"></tbody></table>
+        </div>
+        <div class="table-footer"><button id="more" type="button" hidden>Show more jobs</button></div>
+      </section>
+      <aside class="right">
+        <section class="panel next" aria-labelledby="next-heading">
+          <h2 id="next-heading">Upcoming triggers</h2>
+          <div id="trigger-track" class="track" aria-label="Next triggers by ten-minute window"></div>
+          <ol id="upcoming"></ol>
+        </section>
+        <section class="panel detail" id="detail" aria-label="Job details"></section>
+      </aside>
+    </div>
+    <section class="panel ci" id="ci" aria-labelledby="ci-heading" hidden>
+      <div class="panel-top"><h2 id="ci-heading">GitHub Actions</h2><span id="repo"></span></div>
+      <ul id="runs"></ul>
+    </section>
+  </main>
+  <noscript>Enable JavaScript to view live jobs and use queue controls.</noscript>
+</body>
+</html>

@@ -1,0 +1,95 @@
+import json
+import tempfile
+import threading
+import unittest
+from argparse import Namespace
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from jobharbour.dashboard import Handler, Operator
+from jobharbour.inventory import cadence, description
+from jobharbour.queue import locked
+
+
+class DashboardHTTP(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        config = root / "config.json"
+        config.write_text(json.dumps({"jobs": {"copy-check.service": {}}}))
+        self.directory = root / "state"
+        args = Namespace(host=[], manage=True, config=config, state_dir=self.directory, github=None)
+        self.operator = Operator(args, None)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.local_host = f"127.0.0.1:{self.server.server_port}"
+        self.server.operator = self.operator
+        worker = threading.Thread(target=self.server.serve_forever)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def call(self, method, path, headers=None, value=None):
+        client = HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+        try:
+            client.request(method, path, body=json.dumps(value) if value is not None else None, headers=headers or {})
+            response = client.getresponse()
+            return response.status, response.read()
+        finally:
+            client.close()
+
+    def valid_headers(self):
+        return {"Origin": f"http://{self.server.local_host}", "Content-Type": "application/json",
+                "Cookie": f"jobharbour={self.operator.session}", "X-Jobharbour-Token": self.operator.token}
+
+    def test_assets_and_local_host_guard(self):
+        self.assertEqual(self.call("GET", "/")[0], 403)
+        self.assertEqual(self.call("GET", "/api/overview")[0], 403)
+        self.assertEqual(self.call("GET", f"/session/{self.operator.session}")[0], 303)
+        self.assertEqual(self.call("GET", "/", self.valid_headers())[0], 200)
+        self.assertEqual(self.call("GET", "/app.js", self.valid_headers())[0], 200)
+        self.assertEqual(self.call("GET", "/", {"Host": "untrusted.test"})[0], 403)
+
+    def test_manual_actions_require_local_origin_token_and_manage_mode(self):
+        action = {"action": "pause", "host": "local", "unit": "copy-check.service"}
+        valid = self.valid_headers()
+        for rejected in ({"Origin": "https://untrusted.test"}, {"X-Jobharbour-Token": "invalid"}, {"Cookie": ""}):
+            self.assertEqual(self.call("POST", "/api/action", {**valid, **rejected}, action)[0], 403)
+        self.operator.manage = False
+        self.assertEqual(self.call("POST", "/api/action", valid, action)[0], 403)
+        self.operator.manage = True
+        with locked(self.directory) as (_, state):
+            self.assertEqual(state, {})
+
+    def test_manual_request_stays_inside_catalogue_and_uses_durable_queue(self):
+        valid = self.valid_headers()
+        action = {"action": "request", "host": "local", "unit": "copy-check.service"}
+        self.assertEqual(self.call("POST", "/api/action", valid, {**action, "unit": "unknown.service"})[0], 400)
+        self.assertEqual(self.call("POST", "/api/action", valid, {**action, "action": "stop"})[0], 400)
+        self.assertEqual(self.call("POST", "/api/action", valid, action)[0], 200)
+        self.assertEqual(self.call("POST", "/api/action", valid, {**action, "action": "pause"})[0], 200)
+        with locked(self.directory) as (_, state):
+            self.assertEqual(state["copy-check.service"]["state"], "queued")
+            self.assertTrue(state["copy-check.service"]["paused"])
+
+
+class Inventory(unittest.TestCase):
+    def test_transient_description_never_returns_its_launch_command(self):
+        self.assertEqual(description({"Transient": "yes", "Description": "/usr/bin/example --key private"}),
+                         "Transient systemd service")
+        self.assertEqual(description({"Description": "Copy site assets"}), "Copy site assets")
+
+
+    def test_calendar_and_multiple_monotonic_triggers(self):
+        entries = {
+            "TimersCalendar": ["{ OnCalendar=Sun *-*-* 06:17:00 Europe/Berlin ; next_elapse=Sun 2027-01-03 }"],
+            "TimersMonotonic": ["{ OnBootUSec=3min ; next_elapse=3min }",
+                                "{ OnUnitActiveUSec=10min ; next_elapse=3w 5d }"],
+        }
+        self.assertEqual(cadence(entries), [
+            {"kind": "OnCalendar", "value": "Sun *-*-* 06:17:00 Europe/Berlin"},
+            {"kind": "OnBoot", "value": "3min"},
+            {"kind": "OnUnitActive", "value": "10min"},
+        ])
