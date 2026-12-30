@@ -1,0 +1,12 @@
+{
+  "jobs": {
+    "example-backup.service": {
+      "priority": 20,
+      "min_available_mib": 512,
+      "max_memory_full_avg60": 5,
+      "min_free_mib": {"/var/lib": 2048},
+      "block_units": ["example-import.service"]
+    }
+  },
+  "watch_units": ["example-import.service"]
+}
