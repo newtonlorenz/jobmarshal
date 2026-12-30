@@ -3,7 +3,7 @@ Description=Admit queued jobs to systemd
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/jobharbour tick
+ExecStart=/usr/local/bin/jobharbour tick --quiet
 StateDirectory=jobharbour
 StateDirectoryMode=0700
 RuntimeMaxSec=45s

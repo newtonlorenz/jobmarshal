@@ -37,8 +37,10 @@ def main():
     for name in ("request", "resolve", "pause", "resume"):
         command = commands.add_parser(name)
         command.add_argument("unit")
-    for name in ("tick", "report", "check", "inventory"):
+    for name in ("report", "check", "inventory"):
         commands.add_parser(name)
+    tick = commands.add_parser("tick")
+    tick.add_argument("--quiet", action="store_true", help="suppress the queue snapshot on successful ticks")
     feedback = commands.add_parser("feedback", help="return recent queue decisions as structured JSON")
     feedback.add_argument("--limit", type=int, choices=range(1, 201), metavar="1..200", default=50)
     ci = commands.add_parser("github", help="read recent workflow runs with the operator's GitHub CLI")
@@ -77,7 +79,8 @@ def main():
                 result = queue.tick(args.state_dir, config, now)
             else:
                 result = queue.report(args.state_dir, config, now)
-        print(json.dumps(result, indent=2, sort_keys=True))
+        if args.command != "tick" or not args.quiet:
+            print(json.dumps(result, indent=2, sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
         print(f"jobharbour: {error}", file=sys.stderr)
         return 1
