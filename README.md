@@ -29,6 +29,9 @@ A managed service must use `Type=oneshot`, `Restart=no` and
 attribute the systemd result to the queued request. For a service called
 `example-backup.service`, update its existing timer's target to
 `Unit=jobharbour-request@example-backup.service` in a `[Timer]` drop-in.
+If the base timer already declares `Unit=`, update that assignment in
+the timer you maintain. systemd keeps the earlier explicit target instead
+of replacing it with a second assignment in a drop-in.
 Add each managed service to the dispatcher's `Before=` line. The active
 dispatcher timer references those services so systemd retains their exit
 status after short runs [according to its unit lifecycle rules](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Unit%20Garbage%20Collection).
