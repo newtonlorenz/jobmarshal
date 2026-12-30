@@ -6,6 +6,7 @@ import re
 import secrets
 import shlex
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.cookies import SimpleCookie
@@ -29,7 +30,7 @@ def ssh(host, *command):
         return json.loads(subprocess.check_output(call, text=True, timeout=30, stderr=subprocess.PIPE))
     except subprocess.CalledProcessError as error:
         # Keep remote command output from entering the browser. The operator can inspect their SSH session.
-        print(f"jobharbour: {host}: {error.stderr.strip()[:400]}", flush=True)
+        print(f"jobharbour: {host}: {error.stderr.strip()[:400]}", file=sys.stderr, flush=True)
         raise ValueError(f"{host} could not run Jobharbour. Check SSH, sudo and its installed version.") from None
 
 

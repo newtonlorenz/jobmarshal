@@ -101,10 +101,10 @@ def save(path, state):
 
 
 @contextmanager
-def locked(directory):
+def locked(directory, name="queue"):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / "queue.json"
-    with (directory / "queue.lock").open("a") as lock:
+    path = directory / f"{name}.json"
+    with (directory / f"{name}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             state = json.loads(path.read_text())

@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import inventory, queue
+from . import __version__, inventory, queue
 
 
 def github(repository, workflow, limit):
@@ -31,6 +31,7 @@ def github(repository, workflow, limit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--config", type=Path, default=Path("/etc/jobharbour/config.json"))
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobharbour"))
     commands = parser.add_subparsers(dest="command", required=True)
@@ -43,6 +44,11 @@ def main():
     tick.add_argument("--quiet", action="store_true", help="suppress the queue snapshot on successful ticks")
     feedback = commands.add_parser("feedback", help="return recent queue decisions as structured JSON")
     feedback.add_argument("--limit", type=int, choices=range(1, 201), metavar="1..200", default=50)
+    agent = commands.add_parser("agent-check", help="advise a read-only monitoring hook")
+    agent.add_argument("--host", metavar="SSH_ALIAS")
+    agent.add_argument("--expect", action="append", default=[], metavar="SCHEDULED_SERVICE")
+    agent.add_argument("--history", type=Path, metavar="DIR", help="track rolling success on this operator machine")
+    agent.add_argument("--max-wait", type=int, default=3600, metavar="SECONDS")
     ci = commands.add_parser("github", help="read recent workflow runs with the operator's GitHub CLI")
     ci.add_argument("repository")
     ci.add_argument("--workflow")
@@ -56,6 +62,23 @@ def main():
     args = parser.parse_args()
     now = int(time.time())
     try:
+        if args.command == "agent-check":
+            from .agent import assess
+            from .dashboard import HOST_ALIAS, ssh
+
+            if args.host is not None:
+                if not HOST_ALIAS.fullmatch(args.host):
+                    raise ValueError("use a simple SSH host alias")
+                snapshot = ssh(args.host, "inventory")
+            else:
+                config = queue.policy(json.loads(args.config.read_text()))
+                snapshot = inventory.collect(args.state_dir, config, now)
+            advice = assess(snapshot, args.expect, args.max_wait)
+            if args.history:
+                from .history import observe
+                advice["history"] = observe(args.history, snapshot)
+            print(json.dumps(advice, indent=2, sort_keys=True))
+            return 1 if advice["issues"] else 0
         if args.command == "dashboard":
             from .dashboard import serve
             serve(args, github)
@@ -82,6 +105,9 @@ def main():
         if args.command != "tick" or not args.quiet:
             print(json.dumps(result, indent=2, sort_keys=True))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
+        if args.command == "agent-check":
+            print(json.dumps({"error": "inventory or assessment unavailable", "issues": None}))
+            return 2
         print(f"jobharbour: {error}", file=sys.stderr)
         return 1
     return 0

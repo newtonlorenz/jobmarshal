@@ -5,7 +5,24 @@ operator can see whether a job is waiting for another unit, a shared lock,
 memory headroom or disk space. When conditions clear, systemd starts the
 existing service under its configured account and resource limits.
 
-## Install
+## Quick start on macOS or Linux
+
+Install the operator CLI with npm from the pinned GitHub release. Python
+3.10+ must be on your path. This package provides the same Python CLI and
+web assets with no npm dependencies, installation scripts or background
+services. GitHub Actions reporting also uses your local GitHub CLI login.
+
+```sh
+npm install -g https://github.com/newtonlorenz/jobharbour/releases/download/v0.4.0/jobharbour-0.4.0.tgz
+jobharbour --version
+jobharbour github OWNER/REPO --limit 10
+```
+
+You can also run the release's `jobharbour.pyz` with Python directly.
+Use the Linux installation below to start managing jobs. Keep a system
+dispatcher on a trusted, root-owned installation separate from your npm prefix.
+
+## Linux dispatcher
 
 Use a tagged release of the source on a Linux host with Python 3.10+ and
 systemd. The single-file executable needs no Python dependencies.
@@ -146,3 +163,65 @@ network calls.
 wait and measured runtime while a new request waits. An agent can use these
 alongside the workload's own completion receipt to distinguish proven work
 from a dispatch or a deferral.
+
+### Monitoring hook
+
+Use the operator CLI as a read-only check in a monitoring or agent workflow.
+The remote host only needs the 0.3 inventory interface.
+
+```sh
+jobharbour agent-check --host build-worker --expect example-backup.service --max-wait 3600
+```
+
+Omit `--host` for local checks. Repeat `--expect` for each service that must
+have an active Jobharbour request timer. All managed services are inspected,
+including those queued only by hand. The command assumes the standard
+`jobharbour.timer` dispatcher. It prints JSON and exits with one of these codes.
+
+- **0** means no intervention is indicated. Follow the individual decisions.
+  Wait for eligible work, respect pauses and verify workload receipts after
+  successful exits.
+- **1** means investigate the listed issues. These include missing scheduled
+  jobs, timers bypassing the queue, failed or uncertain attempts, or a wait
+  exceeding the threshold (one hour by default, excluding planned backoff).
+  After three good samples, a running attempt exceeding both five minutes and
+  twice the slowest recent success triggers a progress check.
+- **2** means the check could not assess the host. Treat missing evidence as
+  unknown. Never trigger a replacement run on that basis.
+
+An agent can deduplicate job advice by host, unit, sequence **and action**.
+The action can change as a wait grows without a new queue event. Track timer
+and configuration issues separately by host, unit and problem. The check never
+starts, stops or retries a service.
+
+### Measuring improvements
+
+Run this check regularly from one operator account. Keep the directory private.
+
+```sh
+jobharbour agent-check --host build-worker --expect example-backup.service \
+  --history "$HOME/.local/state/jobharbour"
+```
+
+Each service has two rolling seven-day windows grouped by original request
+time. A successful systemd exit counts once per request. Outstanding, failed
+and uncertain requests stay in the denominator. The check reports extra
+attempts, first-attempt successes, longest observed wait to first dispatch
+and the age of any current request. A window with no requests has a null
+success fraction. A trigger that never reached the queue cannot be counted
+as a request. Cross-check scheduled triggers and workload receipts before
+drawing conclusions.
+
+The operator keeps compact local records for 14 days plus the latest request.
+No job logs, commands or secrets are collected. Sample often enough to see
+at least one overlapping event in the 32-event feed. Check `gap_at` and
+`full_coverage` before comparing windows. A reset or reordered snapshot can
+return exit 2. Preserve the old directory and start a fresh history after
+confirming a host replacement.
+
+For an improvement cycle, identify one cause of missed work, reproduce it
+with a test and change one scheduling rule at a time. Compare equivalent
+jobs after rollout. Reject a change that trades fewer errors for missed
+triggers, longer waits, excess retries or missing output. Share a small
+synthetic reproduction when contributing a fix. Keep private job names,
+host paths and production data out of public issues.

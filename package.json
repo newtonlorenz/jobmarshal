@@ -1,0 +1,15 @@
+{
+  "name": "jobharbour",
+  "version": "0.4.0",
+  "description": "Queue systemd jobs with live resource checks, adaptive scheduling and a private dashboard",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/newtonlorenz/jobharbour.git"
+  },
+  "bin": {"jobharbour": "bin/jobharbour"},
+  "files": ["bin/jobharbour", "jobharbour/*.py", "jobharbour/web/*", "examples/*", "build.sh"],
+  "os": ["linux", "darwin"],
+  "keywords": ["systemd", "jobs", "scheduler", "automation", "monitoring"],
+  "scripts": {"test": "python3 -m unittest discover -s tests"}
+}

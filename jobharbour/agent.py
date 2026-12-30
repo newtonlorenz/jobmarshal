@@ -1,0 +1,72 @@
+"""Read-only decisions for an operator's monitoring hook."""
+
+from . import queue, systemd
+from .inventory import TIMER_REQUEST
+
+
+def action(row, now, max_wait):
+    state = row.get("state", "idle")
+    if state == "uncertain":
+        return "inspect_receipt", "Check the journal and workload output before resolving. Do not resubmit."
+    if state == "failed":
+        return "inspect_failure", "Inspect the exit status and journal before considering another attempt."
+    if state in queue.RUNNING:
+        durations = row.get("successful_durations", [])
+        if len(durations) >= 3 and now - row["started_at"] > max(300, 2 * max(durations)):
+            return "inspect_progress", "Runtime exceeds twice the recent maximum. Check progress without restarting."
+        return "wait", "An attempt is in flight. Leave it running."
+    if row.get("paused"):
+        return "paused", "Respect the operator pause."
+    if state in {"queued", "retry_wait"}:
+        # A long programmed backoff is intentional. Count only the overdue portion.
+        ready = row.get("retry_at", row["requested_at"])
+        if now - ready >= max_wait:
+            return "inspect_wait", "Check the blocking condition and dispatcher. Do not bypass the queue."
+        return "wait", "Jobharbour will recheck eligibility. Do not submit a duplicate."
+    if state == "succeeded":
+        return "verify_output", "The service exited successfully. Verify the workload's own completion receipt."
+    if state == "idle":
+        return "idle", "No request is outstanding."
+    raise ValueError("unrecognised queue state")
+
+
+def assess(snapshot, expected, max_wait):
+    if max_wait < 1:
+        raise ValueError("max-wait must be positive")
+    now = snapshot["checked_at"]
+    jobs = {job["unit"]: job for job in snapshot["jobs"]}
+    managed = {name: job for name, job in jobs.items() if job["managed"]}
+    issues = []
+    decisions = []
+    dispatcher = jobs.get("jobharbour.service", {})
+    if not any(t["unit"] == "jobharbour.timer" and t["active"] == "active"
+               for t in dispatcher.get("timers", [])):
+        issues.append({"unit": "jobharbour.timer", "problem": "dispatcher_timer_inactive"})
+    if dispatcher.get("state") == "failed":
+        issues.append({"unit": "jobharbour.service", "problem": "dispatcher_failed"})
+    for unit in sorted(set(expected) - managed.keys()):
+        issues.append({"unit": unit, "problem": "expected_job_unmanaged"})
+    for unit, job in sorted(managed.items()):
+        row = job["queue"]
+        if not job["systemd"] or not systemd.managed(job["systemd"]):
+            issues.append({"unit": unit, "problem": "incompatible_service"})
+        if job["state"] == "failed" and row.get("state", "idle") in {"idle", "succeeded"}:
+            issues.append({"unit": unit, "problem": "untracked_service_failure"})
+        for timer in job["timers"]:
+            if timer["active"] == "active" and timer["target"] != TIMER_REQUEST + unit:
+                issues.append({"unit": timer["unit"], "problem": "bypasses_queue"})
+        if unit in expected and not any(t["active"] == "active" and t["target"] == TIMER_REQUEST + unit
+                                        for t in job["timers"]):
+            issues.append({"unit": unit, "problem": "no_active_request_timer"})
+        code, message = action(row, now, max_wait)
+        if code.startswith("inspect_"):
+            issues.append({"unit": unit, "problem": code})
+        events = row.get("events", [])
+        decisions.append({
+            "unit": unit, "state": row.get("state", "idle"), "paused": row.get("paused", False),
+            "sequence": events[-1]["sequence"] if events else None,
+            "action": code, "guidance": message, "reason": row.get("reason"),
+            "attempt": row.get("attempts", 0), "retry_at": row.get("retry_at"),
+            "exit_status": row.get("exit_status"), "last_run": row.get("last_run"),
+        })
+    return {"host": snapshot["host"], "checked_at": now, "issues": issues, "decisions": decisions}
