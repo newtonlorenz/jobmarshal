@@ -270,6 +270,13 @@ class QueueTests(unittest.TestCase):
                     BACKUP: {"priority": 1, "reserve_before": {AUDIT_TIMER: 3600}},
                     AUDIT: {"priority": 10}}})
                 self.request(BACKUP, 10)
+                snapshot = queue.report(self.directory, self.config, 10000, self.host)
+                simultaneous = dict(queue.admission_order(
+                    self.config, snapshot["jobs"], snapshot["units"], snapshot["resources"],
+                    self.host.schedule, 10000, simultaneous=True))
+                self.assertEqual(simultaneous[AUDIT]["decision"], "eligible")
+                self.assertEqual(simultaneous[BACKUP]["decision"], "hold")
+                self.assertNotIn(AUDIT, snapshot["jobs"])
                 self.request(AUDIT, 10000)
                 self.assertIn("protected request", self.tick(10000)[BACKUP]["reason"])
                 self.assertEqual(self.host.starts, [AUDIT])

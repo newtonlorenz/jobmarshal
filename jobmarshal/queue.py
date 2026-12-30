@@ -306,6 +306,9 @@ def reconcile(row, unit, job, boot_id, now):
 
 def decision(name, job, config, state, units, resources, active, timers, now):
     row = state.get(name, {})
+    if name in active or systemd.busy(units[name]):
+        return {"decision": "busy", "reasons": [], "predicted_mib": planning.estimate(job, row),
+                "recent_max_seconds": max(row.get("successful_durations", []), default=None)}
     reasons = hold(job, resources, units)
     reasons.extend(reservations(job, timers, now, row.get("successful_durations", [])))
     for timer in job["reserve_before"]:
@@ -316,7 +319,7 @@ def decision(name, job, config, state, units, resources, active, timers, now):
         ):
             reasons.append(f"protected request: {protected}")
     reasons.extend(planning.constraints(name, job, config, state, units, resources, active, now))
-    return {"decision": "busy" if name in active or systemd.busy(units[name]) else "hold" if reasons else "eligible",
+    return {"decision": "hold" if reasons else "eligible",
             "reasons": reasons, "predicted_mib": planning.estimate(job, row),
             "recent_max_seconds": max(row.get("successful_durations", []), default=None)}
 
@@ -329,6 +332,14 @@ def admission_order(config, state, units, resources, timers, now, *, simultaneou
     """Plan a single dispatch pass, reserving each proposed start before the next."""
     jobs = config["jobs"]
     active = occupied(jobs, units, state)
+    if simultaneous:
+        # A protected request arriving now must count before priority sorting,
+        # even if a lower priority job has accumulated hours of ageing.
+        state = dict(state)
+        for name in jobs.keys() - active:
+            row = state.get(name, {})
+            if row.get("state", "idle") in TERMINAL | {"idle"}:
+                state[name] = {**row, "state": "queued", "requested_at": now}
     eligible = []
     for name, job in jobs.items():
         row = state.get(name, {})
