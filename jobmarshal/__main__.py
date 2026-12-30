@@ -76,7 +76,7 @@ def main():
             return args.coordination_handler(args)
         if args.command == "agent-check":
             from .agent import assess
-            from .dashboard import HOST_ALIAS, ssh
+            from .remote import HOST_ALIAS, ssh
 
             if args.host is not None:
                 if not HOST_ALIAS.fullmatch(args.host):

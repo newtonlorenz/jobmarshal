@@ -9,7 +9,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests -v
+      - name: Size the test run
+        id: capacity
+        uses: ./
+        with:
+          max-workers: 4
+          worker-mib: 256
+          wait-seconds: 15
+      - name: Run test modules in parallel
+        env:
+          WORKERS: ${{ steps.capacity.outputs.workers }}
+        run: |
+          [[ "$WORKERS" =~ ^[1-4]$ ]] || exit 1
+          modules=(tests/test*.py)
+          printf '%s\0' "${modules[@]#tests/}" |
+            xargs -0 -n1 -P "$WORKERS" python3 -m unittest discover -s tests -v -p
       - run: tests/npm_smoke.sh
       - run: |
           ./build.sh /tmp/jobmarshal.pyz

@@ -134,6 +134,7 @@ def record(unit, row, now):
     events = row.setdefault("events", [])
     event = {
         "unit": unit,
+        "requested_at": row.get("requested_at"),
         "state": row["state"],
         "paused": row.get("paused", False),
         "reason": row.get("reason"),
@@ -170,7 +171,7 @@ def count(row, key, amount=1):
 
 def new_request(row, now):
     kept = ("paused", "last_run", "events", "successful_durations", "consecutive_failures",
-            "cooldown_until", "recent_peaks", "batch_size", "totals", "daily")
+            "cooldown_until", "recent_peaks", "peak_observed_at", "batch_size", "totals", "daily")
     request = {"state": "queued", "requested_at": now, "attempts": 0,
                **{key: row[key] for key in kept if key in row}}
     count(request, "requests")
@@ -262,7 +263,7 @@ def hold(job, resources, units):
     return reasons
 
 
-def reconcile(row, unit, job, boot_id, now):
+def reconcile(row, unit, job, boot_id, now, monotonic_us):
     if row["boot"] != boot_id:
         count(row, "uncertain")
         row.update(state="uncertain", reason="host rebooted after dispatch", finished_at=now)
@@ -282,7 +283,13 @@ def reconcile(row, unit, job, boot_id, now):
     code = int(unit.get("ExecMainStatus", "0") or "0")
     finished = int(unit.get("ExecMainExitTimestampMonotonic", "0") or "0")
     duration = (finished - stamp) // 1_000_000 if finished >= stamp else None
+    # A late poll does not make the producer's output fresh. Compare the
+    # service and dispatcher on the same boot clock, rounding age upwards.
+    completed_at = None
+    if stamp <= finished <= monotonic_us:
+        completed_at = now - (monotonic_us - finished + 999_999) // 1_000_000
     row.update(result=result, exit_status=code, finished_at=now, last_run={
+        "completed_at": completed_at,
         "result": result,
         "exit_status": code,
         "finished_at": now,
@@ -307,20 +314,23 @@ def reconcile(row, unit, job, boot_id, now):
 def decision(name, job, config, state, units, resources, active, timers, now):
     row = state.get(name, {})
     if name in active or systemd.busy(units[name]):
-        return {"decision": "busy", "reasons": [], "predicted_mib": planning.estimate(job, row),
+        return {"decision": "busy", "reasons": [], "predicted_mib": planning.estimate(job, row, now),
                 "recent_max_seconds": max(row.get("successful_durations", []), default=None)}
     reasons = hold(job, resources, units)
+    if config.get("draining"):
+        reasons.append("waiting for removed service to settle")
+    if name in config.get("cycle_holds", ()):
+        reasons.append("cyclic dependency or protected timer")
     reasons.extend(reservations(job, timers, now, row.get("successful_durations", [])))
     for timer in job["reserve_before"]:
-        trigger = timers.get(timer, {}).get("activates") or timer.removesuffix(".timer") + ".service"
-        protected = trigger.removeprefix("jobmarshal-request@").removeprefix("jobharbour-request@")
+        protected = planning.timer_target(timer, timers)
         if protected != name and protected in config["jobs"] and (
             protected in active or state.get(protected, {}).get("state") in {"queued", "retry_wait"}
         ):
             reasons.append(f"protected request: {protected}")
     reasons.extend(planning.constraints(name, job, config, state, units, resources, active, now))
     return {"decision": "hold" if reasons else "eligible",
-            "reasons": reasons, "predicted_mib": planning.estimate(job, row),
+            "reasons": reasons, "predicted_mib": planning.estimate(job, row, now),
             "recent_max_seconds": max(row.get("successful_durations", []), default=None)}
 
 
@@ -332,6 +342,8 @@ def admission_order(config, state, units, resources, timers, now, *, simultaneou
     """Plan a single dispatch pass, reserving each proposed start before the next."""
     jobs = config["jobs"]
     active = occupied(jobs, units, state)
+    if timers and "cycle_holds" not in config:
+        config = {**config, "cycle_holds": planning.blocked_graph(jobs, timers)}
     if simultaneous:
         # A protected request arriving now must count before priority sorting,
         # even if a lower priority job has accumulated hours of ageing.
@@ -356,6 +368,24 @@ def admission_order(config, state, units, resources, timers, now, *, simultaneou
         yield name, proposed
 
 
+def check_removed(state, jobs, backend, boot_id, now):
+    """Keep unknown in-flight policy conflicts isolated until the old launch settles."""
+    removed = {name for name, row in state.items() if name not in jobs and row["state"] in RUNNING}
+    if not removed:
+        return False
+    units = backend.units(removed)
+    pending = False
+    for name in removed:
+        row = state[name]
+        if systemd.busy(units[name]) or (row["boot"] == boot_id and now < row["started_at"] + 60):
+            pending = True
+            row["reason"] = "policy removed during dispatch, waiting for service to settle"
+        else:
+            count(row, "uncertain")
+            row.update(state="uncertain", reason="policy removed during dispatch, inspect output", finished_at=now)
+    return pending
+
+
 def tick(directory, config, now, backend=systemd):
     with locked(directory) as (path, state):
         units, resources = sample(config, backend, observe=False)
@@ -375,12 +405,13 @@ def tick(directory, config, now, backend=systemd):
                 # Apply the reservation hold only to jobs that depend on the missing sample.
                 pass
         boot_id = backend.boot()
+        monotonic_us = backend.monotonic_us()
+        if check_removed(state, jobs, backend, boot_id, now):
+            config = {**config, "draining": True}
         for unit, row in state.items():
-            if row["state"] not in RUNNING:
+            if row["state"] not in RUNNING or unit not in jobs:
                 continue
-            if unit not in jobs:
-                raise ValueError(f"in-flight unit removed from policy: {unit}")
-            reconcile(row, units[unit], jobs[unit], boot_id, now)
+            reconcile(row, units[unit], jobs[unit], boot_id, now, monotonic_us)
         dispatched = []
         for selected, proposed in admission_order(config, state, units, resources, timers, now):
             job = jobs[selected]

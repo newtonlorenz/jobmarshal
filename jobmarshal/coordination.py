@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import dashboard, queue, systemd
+from . import queue, remote, systemd
 
 
 def advise_ci(runs):
@@ -153,11 +153,11 @@ def _candidate(unit, snapshot, legacy):
     return {"score": round(score, 2), "spare_mib": room, "managed_running": active, "load_per_cpu": per_cpu}
 
 
-def route(unit, hosts, *, legacy=False, submit=False, request_id=None, ledger=None, transport=dashboard.ssh):
+def route(unit, hosts, *, legacy=False, submit=False, request_id=None, ledger=None, transport=remote.ssh):
     """Select a single managed replica. Record intent before the only request."""
     if not queue.UNIT.fullmatch(unit) or not unit.endswith(".service") or unit.startswith("-"):
         raise ValueError("use an exact service unit")
-    if not 1 <= len(hosts) <= 10 or not all(dashboard.HOST_ALIAS.fullmatch(h) for h in hosts):
+    if not 1 <= len(hosts) <= 10 or not all(remote.HOST_ALIAS.fullmatch(h) for h in hosts):
         raise ValueError("supply one to ten SSH aliases")
     hosts = sorted(set(hosts))
 

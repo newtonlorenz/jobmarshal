@@ -1,0 +1,80 @@
+name: JobMarshal worker capacity
+description: Size parallel work for the CPU and memory available on this Linux runner.
+inputs:
+  max-workers:
+    description: Maximum parallel workers
+    required: true
+  worker-mib:
+    description: Peak extra memory per worker in MiB
+    required: true
+  reserve-mib:
+    description: Memory to leave for shared fixtures and other services in MiB
+    default: '512'
+  wait-seconds:
+    description: Seconds to wait for at least one worker slot (0 to 300)
+    default: '0'
+outputs:
+  workers:
+    description: Positive worker count on success
+    value: ${{ steps.size.outputs.workers }}
+  cpu-slots:
+    description: Workers allowed by CPU affinity and quota
+    value: ${{ steps.size.outputs.cpu-slots }}
+  memory-slots:
+    description: Workers that fit after reserving memory
+    value: ${{ steps.size.outputs.memory-slots }}
+  available-mib:
+    description: Available memory before applying the reserve
+    value: ${{ steps.size.outputs.available-mib }}
+  samples:
+    description: Number of capacity readings
+    value: ${{ steps.size.outputs.samples }}
+runs:
+  using: composite
+  steps:
+    - id: size
+      shell: bash
+      env:
+        MAX_WORKERS: ${{ inputs.max-workers }}
+        WORKER_MIB: ${{ inputs.worker-mib }}
+        RESERVE_MIB: ${{ inputs.reserve-mib }}
+        WAIT_SECONDS: ${{ inputs.wait-seconds }}
+      run: |
+        python3 -I -S -B - <<'PY'
+        import os
+        import sys
+        import time
+
+        sys.path.insert(0, os.environ["GITHUB_ACTION_PATH"])
+        from jobmarshal.coordination import worker_capacity
+
+        try:
+            maximum = int(os.environ["MAX_WORKERS"])
+            worker = int(os.environ["WORKER_MIB"])
+            reserve = int(os.environ["RESERVE_MIB"])
+            wait = int(os.environ["WAIT_SECONDS"])
+        except ValueError:
+            sys.exit("JobMarshal inputs must be integers")
+        if not 0 <= wait <= 300:
+            sys.exit("wait-seconds must be between 0 and 300")
+
+        deadline = time.monotonic() + wait
+        samples = 0
+        while True:
+            samples += 1
+            capacity = worker_capacity(maximum, worker, reserve)
+            if capacity["available_mib"] is None:
+                sys.exit("Linux memory readings unavailable")
+            if capacity["workers"] > 0:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                sys.exit(f"No worker fits after {samples} capacity reading(s)")
+            time.sleep(min(5, remaining))
+
+        print(f"JobMarshal measured {capacity['workers']} worker(s) after {samples} reading(s)")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            for field in ("workers", "cpu_slots", "memory_slots", "available_mib"):
+                print(f"{field.replace('_', '-')}={capacity[field]}", file=output)
+            print(f"samples={samples}", file=output)
+        PY

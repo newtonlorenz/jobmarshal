@@ -5,19 +5,26 @@ operator can see whether a job is waiting for another unit, a shared lock,
 memory headroom or disk space. When conditions clear, systemd starts the
 existing service under its configured account and resource limits.
 
+## Where to start
+
+- **GitHub Actions** · [Choose a safe worker count](docs/action.md) on a Linux runner with no service installation.
+- **Existing Linux timers** · [Preview a policy](docs/planning.md) before handing over a schedule.
+- **Operations** · [Open the dashboard](#dashboard) or [connect an agent](#monitoring-hook).
+- **Contributors** · [Architecture, test commands and regression cases](CONTRIBUTING.md).
+
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.5.1).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.6.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.5.1
-curl -fLO "$base/jobmarshal-0.5.1.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.6.0
+curl -fLO "$base/jobmarshal-0.6.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.5.1.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.5.1.tgz
+grep '  jobmarshal-0.6.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.6.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -232,7 +239,7 @@ jobmarshal agent-check --host build-worker --expect example-backup.service \
   --history "$HOME/.local/state/jobmarshal"
 ```
 
-Each service has two rolling seven-day windows grouped by original request
+Each service has two rolling seven-day event windows grouped by original request
 time. A successful systemd exit counts once per request. Outstanding, failed
 and uncertain requests stay in the denominator. The check reports extra
 attempts, first-attempt successes, longest observed wait to first dispatch
@@ -240,6 +247,14 @@ and the age of any current request. A window with no requests has a null
 success fraction. A trigger that never reached the queue cannot be counted
 as a request. Cross-check scheduled triggers and workload receipts before
 drawing conclusions.
+
+For frequent jobs, use `history[unit].daily_windows` to compare the last
+seven **completed UTC dates** with the preceding seven, independently of
+the 32-event limit. Each window includes requests, verified and exit-only
+successes, first-attempt successes, coalesced submissions and cumulative time
+to first start. A missing date marks coverage partial, including for infrequent
+jobs. A populated date alone cannot establish that every scheduled trigger
+arrived. Compare the same service and schedule across both windows.
 
 The operator keeps compact local records for 14 days plus the latest request.
 No job logs, commands or secrets are collected. Sample often enough to see

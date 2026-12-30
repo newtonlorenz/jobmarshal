@@ -20,6 +20,8 @@ def action(row, now, max_wait):
     if row.get("paused"):
         return "paused", "Respect the operator pause."
     if state in {"queued", "retry_wait"}:
+        if "cyclic dependency" in (row.get("reason") or ""):
+            return "inspect_policy", "Check protected timer targets and prerequisites for a cycle."
         # A long programmed backoff is intentional. Count only the overdue portion.
         ready = row.get("retry_at", row["requested_at"])
         if now - ready >= max_wait:
@@ -48,6 +50,11 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
         issues.append({"unit": f"{name}.timer", "problem": "dispatcher_timer_inactive"})
     if dispatcher.get("state") == "failed":
         issues.append({"unit": f"{name}.service", "problem": "dispatcher_failed"})
+    for unit, job in jobs.items():
+        state = job.get("queue", {}).get("state")
+        if not job["managed"] and state in queue.RUNNING | {"queued", "uncertain", "retry_wait"}:
+            issues.append({"unit": unit, "problem": "unmanaged_request", "state": state,
+                           "guidance": "Inspect the previous policy and output. Restore ownership before recovery."})
     for unit in sorted(set(expected) - managed.keys()):
         issues.append({"unit": unit, "problem": "expected_job_unmanaged"})
     for unit, job in sorted(managed.items()):

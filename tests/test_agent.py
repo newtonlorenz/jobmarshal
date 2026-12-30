@@ -39,6 +39,13 @@ class AgentCheck(unittest.TestCase):
         for state, problem in (("uncertain", "inspect_receipt"), ("failed", "inspect_failure")):
             self.assertEqual(self.check(state=state, paused=True)["issues"][0]["problem"], problem)
 
+    def test_tracks_removed_work_and_flags_a_cycle_without_waiting_an_hour(self):
+        self.assertEqual(self.check(state="queued", requested_at=2000,
+                         reason="cyclic dependency or protected timer")["issues"][0]["problem"], "inspect_policy")
+        self.job["managed"] = False
+        self.job["queue"] = {"state": "uncertain"}
+        self.assertEqual(assess(self.snapshot, [], 600)["issues"][0]["problem"], "unmanaged_request")
+
     def test_progress_threshold_needs_history_and_never_orders_a_restart(self):
         row = dict(state="running", started_at=600)
         self.assertEqual(self.check(**row, successful_durations=[10, 20])["issues"], [])
@@ -143,3 +150,72 @@ class History(unittest.TestCase):
         self.row.update(requested_at=self.now - 100, started_at=self.now - 90, attempts=1)
         self.assertEqual(self.observe()["last_7_days"]["max_first_wait_seconds"], 10)
         self.assertGreater(self.observe(16 * 86400)["outstanding_seconds"], 14 * 86400)
+
+    def test_completed_utc_dates_survive_event_rollover_and_exclude_today(self):
+        from datetime import datetime, timezone
+
+        self.now = int(datetime(2027, 1, 15, tzinfo=timezone.utc).timestamp())
+        self.row["events"] = [{"sequence": 900, "state": "queued", "at": self.now, "attempt": 0}]
+        self.row["daily"] = {
+            f"2027-01-{day:02d}": {"requests": 100, "succeeded": 90, "verified": 88,
+                                  "exit_only": 2, "failed": 6, "deferred": 2, "uncertain": 1,
+                                  "first_attempt_successes": 80, "attempts": 110,
+                                  "first_wait_seconds": 400, "coalesced": 12}
+            for day in range(1, 15)
+        }
+        self.row["daily"]["2027-01-15"] = {"requests": 42}
+        self.row["daily"]["2026-12-31"] = {"requests": 123}
+        self.row["daily"]["2027-01-01"] = {"requests": 100, "succeeded": 100}
+        report = self.observe()
+        self.assertFalse(report["full_coverage"])
+        self.assertEqual(report["gap_at"], self.now)
+        daily = report["daily_windows"]
+        self.assertTrue(daily["full_coverage"])
+        current = daily["last_7_days"]
+        self.assertEqual((current["start"], current["end_exclusive"]), ("2027-01-08", "2027-01-15"))
+        self.assertEqual((current["requests"], current["succeeded"], current["verified"]), (700, 630, 616))
+        self.assertEqual(current["success_fraction"], 0.9)
+        self.assertEqual(current["outstanding"], 7)
+        self.assertEqual((current["attempts"], current["coalesced"], current["first_wait_seconds"]), (770, 84, 2800))
+        self.assertEqual(daily["previous_7_days"]["succeeded"], 640)
+        self.assertEqual(self.observe(86399)["daily_windows"], daily)
+        self.assertEqual(self.observe(86400)["daily_windows"]["last_7_days"]["requests"], 642)
+
+    def test_sparse_and_absent_daily_history_are_explicitly_partial(self):
+        from datetime import datetime, timezone
+
+        self.now = int(datetime(2027, 1, 15, tzinfo=timezone.utc).timestamp())
+        empty = self.observe()["daily_windows"]
+        self.assertFalse(empty["full_coverage"])
+        self.assertIsNone(empty["last_7_days"]["success_fraction"])
+        self.row["daily"] = {"2027-01-09": {"requests": 2, "succeeded": 1, "failed": 1},
+                             "2027-01-07": {"succeeded": 1}}
+        daily = self.observe()["daily_windows"]
+        self.assertFalse(daily["full_coverage"])
+        self.assertEqual(daily["last_7_days"]["days_present"], 1)
+        self.assertEqual(daily["last_7_days"]["success_fraction"], 0.5)
+        self.assertFalse(daily["last_7_days"]["full_coverage"])
+        self.assertIsNone(daily["previous_7_days"]["success_fraction"])
+        self.assertIsNone(daily["previous_7_days"]["outstanding"])
+
+    def test_rollover_preserves_request_identity_for_continuing_and_replaced_holds(self):
+        self.row.update(requested_at=self.now - 200, attempts=0)
+        self.append("queued", -200)
+        self.observe()
+        self.row["events"] = [{"sequence": 60, "state": "queued", "at": self.now, "attempt": 0}]
+        report = self.observe()
+        self.assertEqual(report["outstanding_seconds"], 200)
+        self.assertEqual(report["last_7_days"]["requests"], 1)
+        self.assertEqual(report["gap_at"], self.now)
+        self.row["events"] = [
+            {"sequence": 110, "state": "queued", "at": self.now + 50, "attempt": 0, "requested_at": self.now + 5},
+            {"sequence": 111, "state": "succeeded", "at": self.now + 60, "attempt": 1, "requested_at": self.now + 5},
+            {"sequence": 112, "state": "queued", "at": self.now + 90, "attempt": 0, "requested_at": self.now + 90},
+        ]
+        self.row["requested_at"] = self.now + 90
+        report = self.observe(100)
+        self.assertEqual(report["outstanding_seconds"], 10)
+        self.assertEqual(report["last_7_days"]["outstanding"], 1)
+        self.assertEqual(report["last_7_days"]["succeeded"], 1)
+        self.assertEqual(report["last_7_days"]["requests"], 2)
+        self.assertFalse(report["full_coverage"])

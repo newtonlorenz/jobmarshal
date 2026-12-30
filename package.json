@@ -1,6 +1,6 @@
 {
   "name": "jobmarshal",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Queue systemd jobs with live resource checks, adaptive scheduling and a private dashboard",
   "license": "MIT",
   "repository": {
@@ -8,7 +8,7 @@
     "url": "git+https://github.com/newtonlorenz/jobmarshal.git"
   },
   "bin": {"jobmarshal": "bin/jobmarshal"},
-  "files": ["bin/jobmarshal", "jobmarshal/*.py", "jobmarshal/web/*", "examples/*", "docs/*.md", "build.sh"],
+  "files": ["bin/jobmarshal", "jobmarshal/*.py", "jobmarshal/web/*", "examples/*", "docs/*.md", "CONTRIBUTING.md", "build.sh"],
   "os": ["linux", "darwin"],
   "keywords": ["systemd", "jobs", "scheduler", "automation", "monitoring"],
   "scripts": {"test": "python3 -m unittest discover -s tests"}

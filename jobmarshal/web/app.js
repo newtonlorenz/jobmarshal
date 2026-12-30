@@ -14,7 +14,7 @@ const priority = { attention: 0, running: 1, waiting: 2, scheduled: 3, idle: 4 }
 let data = { hosts: [], ci: null, can_manage: false };
 let selected, refreshTask, actionPending, refreshedAt;
 let failed = false;
-let limit = 30;
+const limits = new Map();
 let horizon = 60;
 
 function el(tag, value = "", className) {
@@ -105,6 +105,7 @@ function jobButton(job) {
     $("message").textContent = "";
     detail(job);
     $("inspector").showModal();
+    updateFreshness();
     $("inspector").scrollTop = 0;
   }, "job-button");
   node.dataset.job = job.key;
@@ -120,10 +121,23 @@ function state(label, tone) {
   return el("span", label, `state ${tone}`);
 }
 
+// Build only the visible rows. Keep each section's expansion across automatic refreshes.
+function appendRows(parent, items, key, label, draw) {
+  const count = limits.get(key) || 30;
+  for (const item of items.slice(0, count)) parent.append(draw(item));
+  if (items.length <= count) return;
+  const more = button(`Show more ${label} · ${count} of ${items.length}`, () => {
+    limits.set(key, count + 30);
+    render();
+  }, "more");
+  more.dataset.more = key;
+  parent.append(more);
+}
+
 function showJobs(filter) {
   $("query").value = "";
   $("filter").value = filter;
-  limit = 30;
+  limits.delete("jobs");
   location.hash = "jobs";
 }
 
@@ -154,9 +168,9 @@ function inventory(jobs) {
       (filter === "shadow" && !job.managed && job.shadow) || job.category === filter;
     return match && [job.unit, job.description, job.host].some(value => value?.toLowerCase().includes(query));
   });
-  const result = panel(`${visible.length} of ${jobs.length} jobs`, ...visible.slice(0, limit).map(job => jobRow(job, true)));
+  const result = panel(`${visible.length} of ${jobs.length} jobs`);
   if (!visible.length) result.append(empty("No jobs match this view."));
-  if (visible.length > limit) result.append(button("Show more jobs", () => { limit += 30; render(); }, "more"));
+  appendRows(result, visible, "jobs", "jobs", job => jobRow(job, true));
   return result;
 }
 
@@ -260,7 +274,7 @@ function timeline(jobs) {
   if (upcoming.length) list.append(group("track-row", muted(""), group("scale", ...ticks)));
   else list.append(empty("No known triggers in this period."));
   const endByHost = new Map();
-  for (const { job, timer, at } of upcoming) {
+  appendRows(list, upcoming, "timeline", "triggers", ({ job, timer, at }) => {
     const recorded = job.queue.last_run?.duration_seconds;
     const runtime = Number.isFinite(recorded) && recorded > 0 ? recorded : null;
     const graph = svg("svg", { viewBox: "0 0 1000 28", preserveAspectRatio: "none", "aria-hidden": true });
@@ -277,8 +291,8 @@ function timeline(jobs) {
       overlap && el("span", "Possible overlap on this host", "waiting"));
     const line = group("track-row", label, graph);
     line.title = timer.unit;
-    list.append(line);
-  }
+    return line;
+  });
   const events = jobs.flatMap(job => (job.queue.events || []).map(event => ({ job, event })))
     .sort((a, b) => b.event.at - a.event.at || b.event.sequence - a.event.sequence);
   const history = panel("Recent queue events");
@@ -340,15 +354,16 @@ function reliability(jobs) {
 }
 
 function intelligence(hosts, jobs) {
+  const byKey = new Map(jobs.map(job => [job.key, job]));
   const incidents = panel("Recorded failures");
   const shadows = panel("Admission forecast", muted("Managed jobs use the current rules. Shadow jobs simulate the proposed rules and keep their existing timers."));
   const suggestions = jobs.filter(j => j.shadow);
-  for (const job of suggestions) {
+  appendRows(shadows, suggestions, "forecast", "forecasts", job => {
     const { decision, reasons } = job.shadow;
     const mode = job.managed ? "Managed" : "Shadow";
-    shadows.append(row(jobButton(job), [job.host, mode, ...(reasons || [])].join(" · "),
-      state(labels[decision] || readable(decision), decision === "hold" ? "waiting" : "idle")));
-  }
+    return row(jobButton(job), [job.host, mode, ...(reasons || [])].join(" · "),
+      state(labels[decision] || readable(decision), decision === "hold" ? "waiting" : "idle"));
+  });
   if (!suggestions.length) shadows.append(empty("No shadow policies reported."));
   for (const host of hosts) {
     const journal = host.journal;
@@ -364,26 +379,28 @@ function intelligence(hosts, jobs) {
       incidents.append(empty(`${host.name} · ${host.incidents && journal?.coverage !== "unknown" && !journal?.unavailable?.includes("failures") ? "No failures in available records" : "Failure history unavailable"}`));
       continue;
     }
-    for (const incident of host.incidents) {
-      const job = jobs.find(j => j.host === host.name && j.unit === incident.unit);
+    appendRows(incidents, host.incidents, "incidents/" + host.name, `${host.name} failures`, incident => {
+      const job = byKey.get(host.name + "/" + incident.unit);
       const note = group("when", muted(host.name), muted(readable(incident.result)), stamp(incident.last_at * 1000));
       const title = job ? jobButton(job) : el("strong", incident.unit);
       const extra = incident.later_activation && muted("Later activation recorded");
-      incidents.append(group("row", group("identity", title, note, extra, incident.guidance && muted(incident.guidance)), state(`× ${incident.count}`, "attention")));
-    }
+      return group("row", group("identity", title, note, extra, incident.guidance && muted(incident.guidance)),
+        state(`× ${incident.count}`, "attention"));
+    });
   }
   const records = jobs.filter(job => job.queue.last_run);
   const timings = panel("Last measured runs");
-  for (const job of records) {
+  appendRows(timings, records, "measurements", "runs", job => {
     const run = job.queue.last_run;
     const detail = `${job.host} · ${readable(run.verification || run.result || "Unknown result")} · Wait ${duration(run.wait_seconds)} · Runtime ${duration(run.duration_seconds)} · Attempt ${finite(run.attempt)}`;
-    timings.append(row(jobButton(job), detail, stamp(run.finished_at * 1000)));
-  }
+    return row(jobButton(job), detail, stamp(run.finished_at * 1000));
+  });
   if (!records.length) timings.append(empty("No completed runs measured yet."));
   return group("split", group("stack", reliability(jobs), incidents, timings), shadows);
 }
 
 function agents(hosts, jobs) {
+  const byKey = new Map(jobs.map(job => [job.key, job]));
   const reports = hosts.map(host => {
     const report = panel(host.name, group("checked", muted("Host checked"), stamp(host.checked_at * 1000)));
     const advice = host.advice;
@@ -393,17 +410,17 @@ function agents(hosts, jobs) {
     }
     report.append(el("h3", "Investigate"));
     if (!advice.issues.length) report.append(muted("No intervention indicated."));
-    for (const issue of advice.issues) {
-      const job = jobs.find(j => j.host === host.name && j.unit === issue.unit);
-      report.append(row(job ? jobButton(job) : el("strong", issue.unit), [readable(issue.problem), issue.guidance].filter(Boolean).join(" · ")));
-    }
+    appendRows(report, advice.issues, "issues/" + host.name, `${host.name} issues`, issue => {
+      const job = byKey.get(host.name + "/" + issue.unit);
+      return row(job ? jobButton(job) : el("strong", issue.unit), [readable(issue.problem), issue.guidance].filter(Boolean).join(" · "));
+    });
     if (advice.decisions?.length) report.append(el("h3", "Guidance"));
-    for (const item of advice.decisions || []) {
-      const job = jobs.find(j => j.host === host.name && j.unit === item.unit);
-      report.append(group("entry", job ? jobButton(job) : el("strong", item.unit),
+    appendRows(report, advice.decisions || [], "guidance/" + host.name, `${host.name} decisions`, item => {
+      const job = byKey.get(host.name + "/" + item.unit);
+      return group("entry", job ? jobButton(job) : el("strong", item.unit),
         el("p", item.guidance || readable(item.action)),
-        muted([readable(item.action), item.sequence != null && `Event ${item.sequence}`, item.reason].filter(Boolean).join(" · "))));
-    }
+        muted([readable(item.action), item.sequence != null && `Event ${item.sequence}`, item.reason].filter(Boolean).join(" · ")));
+    });
     return report;
   });
   const ci = data.ci;
@@ -417,8 +434,14 @@ function agents(hosts, jobs) {
   return group("stack", group("hosts", ...reports), ci && advice);
 }
 
-function stale() {
-  return failed || !refreshedAt || Date.now() - refreshedAt > 60000;
+// Overview requests can finish long after the first host was sampled.
+function staleHost(host) {
+  return !Number.isFinite(host?.checked_at) || Math.abs(Date.now() - host.checked_at * 1000) > 60000;
+}
+
+function stale(name) {
+  return failed || !refreshedAt || Date.now() - refreshedAt > 60000 ||
+    staleHost(data.hosts.find(host => host.name === name && !host.error));
 }
 
 function controls(job) {
@@ -429,7 +452,7 @@ function controls(job) {
   for (const [action, title] of actions) {
     const node = button(title, () => act(action, job));
     const inFlight = job.state === "running" || ["starting", "running", "queued", "retry_wait"].includes(job.queue.state);
-    node.disabled = actionPending || stale() || (["request", "resolve"].includes(action) && inFlight);
+    node.disabled = actionPending || stale(job.host) || (["request", "resolve"].includes(action) && inFlight);
     node.dataset.action = action;
     box.append(node);
   }
@@ -517,8 +540,13 @@ function detail(job) {
 
 function updateFreshness() {
   const age = refreshedAt && (Date.now() - refreshedAt) / 1000;
-  if (stale()) $("detail").querySelectorAll("[data-action]").forEach(node => { node.disabled = true; });
-  const live = data.hosts.filter(h => !h.error).length;
+  if ($("inspector").open) {
+    const locked = stale(selected?.split("/")[0]);
+    const actions = $("detail").querySelectorAll("[data-action]");
+    if (locked) actions.forEach(node => { node.disabled = true; });
+    $("locked").hidden = !locked || !actions.length;
+  }
+  const live = data.hosts.filter(h => !h.error && !staleHost(h)).length;
   const message = $("freshness");
   message.classList.toggle("notice", Boolean(failed || age > 60 || live < data.hosts.length));
   if (!refreshedAt) message.textContent = failed ? "Cannot load reports" : "Connecting to hosts…";
@@ -541,7 +569,8 @@ function render() {
   $("access").textContent = refreshedAt ? (data.can_manage ? "Manage mode" : "Read only") : "";
   $("filters").hidden = view !== "jobs";
   const hosts = data.hosts.filter(h => !$("host").value || h.name === $("host").value);
-  $("host-errors").replaceChildren(...hosts.filter(h => h.error).map(h => el("p", `${h.name} · ${h.error}`, "notice")));
+  $("host-errors").replaceChildren(...hosts.filter(h => h.error || staleHost(h)).map(h =>
+    el("p", `${h.name} · ${h.error || "Stale host report. Check the host clock and connection."}`, "notice")));
   const live = hosts.filter(h => !h.error);
   const jobs = listJobs(live);
   const views = { overview, jobs: inventory, timeline, infrastructure: () => infrastructure(live),
@@ -552,6 +581,9 @@ function render() {
   if ($("inspector").open) detail(jobs.find(j => j.key === selected));
   if (focus?.dataset.action) {
     [...$("detail").querySelectorAll("button")].find(b => b.dataset.action === focus.dataset.action)?.focus({ preventScroll: true });
+  }
+  if (focus?.dataset.more) {
+    [...page.querySelectorAll("[data-more]")].find(b => b.dataset.more === focus.dataset.more)?.focus({ preventScroll: true });
   }
   if (focus?.dataset.job) {
     [...page.querySelectorAll("button")].find(b => b.dataset.job === focus.dataset.job)?.focus({ preventScroll: true });
@@ -584,9 +616,13 @@ async function loadOverview() {
 }
 
 async function act(action, job) {
-  if (actionPending || stale()) return;
+  if (actionPending) return;
+  if (stale(job.host)) {
+    updateFreshness();
+    return refresh();
+  }
   if (action === "resolve" && !window.confirm(`Requeue ${job.unit} on ${job.host} after checking the journal and workload output? This may repeat previous work.`)) return;
-  if (stale()) return refresh();
+  if (stale(job.host)) return refresh();
   actionPending = true;
   const notice = $("message");
   notice.textContent = "Updating…";
@@ -615,7 +651,7 @@ async function act(action, job) {
 }
 
 for (const name of ["query", "host", "filter"]) {
-  $(name).addEventListener(name === "query" ? "input" : "change", () => { limit = 30; render(); });
+  $(name).addEventListener(name === "query" ? "input" : "change", () => { limits.clear(); render(); });
 }
 $("refresh").addEventListener("click", refresh);
 $("inspector").addEventListener("close", () => {

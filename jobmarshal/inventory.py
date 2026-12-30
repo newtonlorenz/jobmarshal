@@ -4,7 +4,7 @@ import re
 import socket
 import time
 
-from . import queue, systemd, telemetry
+from . import planning, queue, systemd, telemetry
 
 
 TIMER_PROPERTIES = ("Id", "Description", "Unit", "ActiveState", "UnitFileState",
@@ -75,7 +75,7 @@ def collect(directory, config, now=None, *, include_journal=True):
         })
     active = identifiers(systemd.systemctl("list-units", "--type=service", "--state=running,activating,failed",
                                            "--no-legend", "--plain"))
-    names = {name for name in active | timers.keys() | snapshot["units"].keys()
+    names = {name for name in active | timers.keys() | snapshot["units"].keys() | snapshot["jobs"].keys()
              if queue.UNIT.fullmatch(name) and name.endswith(".service")}
     reported = describe(names, SERVICE_PROPERTIES)
     jobs = []
@@ -117,7 +117,10 @@ def apply_predictions(config, jobs, snapshot, schedule, now):
             candidates.setdefault(name, queue.JOB_DEFAULTS)
             units.setdefault(name, item["systemd"])
     live = {k: v for k, v in candidates.items() if units.get(k, {}).get("LoadState") == "loaded"}
-    simultaneous = dict(queue.admission_order({**config, "jobs": live}, state, units,
+    draining = any(name not in config["jobs"] and row["state"] in queue.RUNNING for name, row in state.items())
+    config = {**config, "draining": draining, "cycle_holds": planning.blocked_graph(config["jobs"], schedule)}
+    proposed = {**config, "jobs": live, "cycle_holds": planning.blocked_graph(live, schedule)}
+    simultaneous = dict(queue.admission_order(proposed, state, units,
                                                snapshot["resources"], schedule, now, simultaneous=True))
     simulated = queue.occupied(live, units, state)
     for item in jobs:
@@ -131,7 +134,7 @@ def apply_predictions(config, jobs, snapshot, schedule, now):
         item["policy"] = job
         # A proposed policy must never become part of the production gate.
         managed = item["managed"]
-        context = config if managed else {**config, "jobs": live}
+        context = config if managed else proposed
         item["shadow"] = queue.decision(name, job, context, state, units, snapshot["resources"],
                                         active if managed else simulated, schedule, now)
         item["shadow"]["simultaneous"] = simultaneous[name]

@@ -1,5 +1,6 @@
 """Optional UI smoke check. Run with Python Playwright and its Chromium or CHROME_PATH."""
 
+from datetime import datetime, timezone
 import os
 import time
 from pathlib import Path
@@ -41,17 +42,35 @@ def snapshot():
             "ci": ci, "can_manage": True, "token": "test-token"}
 
 
+def stress_inventory(report):
+    """Eight busy hosts and a failed one, without contacting any real worker."""
+    seed = report["hosts"][0]
+    seed["jobs"][0]["timers"][0]["next"] = (seed["checked_at"] + 600) * 1000000
+    jobs = [{**seed["jobs"][0], "unit": f"backup-{index:04d}.service", "shadow": seed["jobs"][1]["shadow"]}
+            for index in range(250)]
+    issues = [{"unit": job["unit"], "problem": "inspect_receipt"} for job in jobs]
+    decisions = [dict(seed["advice"]["decisions"][0], unit=job["unit"]) for job in jobs]
+    incidents = [dict(seed["incidents"][0], unit=job["unit"]) for job in jobs]
+    report["hosts"][:1] = [dict(seed, name=f"worker-{index}", jobs=jobs, incidents=incidents,
+                                 advice={"issues": issues, "decisions": decisions}) for index in range(8)]
+
+
 def exercise(chrome, width):
     page = chrome.new_page(viewport={"width": width, "height": 900})
     report = snapshot()
     errors = []
     calls = []
+    held = []
+    delay = False
     page.on("pageerror", lambda exc: errors.append(str(exc)))
 
     def respond(route):
         path = route.request.url.removeprefix("http://localhost/")
         if path == "api/overview":
-            route.fulfill(json=report)
+            if delay:
+                held.append(route)
+            else:
+                route.fulfill(json=report)
         elif path == "api/action":
             payload = route.request.post_data_json
             calls.append((payload, route.request.headers.get("x-jobmarshal-token")))
@@ -90,6 +109,32 @@ def exercise(chrome, width):
         dialog.locator(f'[data-action="{action}"]').click()
         dialog.locator('[data-action="resume"]' if action == "pause" else '[data-action="pause"]').wait_for()
         assert calls[-1] == ({"action": action, "host": "worker", "unit": UNIT}, "test-token")
+    # A slow refresh must not keep an old action alive, even between freshness ticks.
+    page.keyboard.press("Escape")
+    delay = True
+    with page.expect_request("**/api/overview"):
+        page.locator("#refresh").click()
+    page.locator("#content .job-button").press("Enter")
+    assert dialog.locator('[data-action="pause"]').is_enabled()
+    later = int(time.time()) + 90
+    page.clock.set_fixed_time(datetime.fromtimestamp(later, tz=timezone.utc))
+    dialog.locator('[data-action="pause"]').dispatch_event("click")
+    dialog.locator("#locked").wait_for()
+    assert dialog.locator('[data-action="pause"]').is_disabled()
+    assert len(calls) == 2 and len(held) == 1
+    # Newly fetched data can itself be stale. A transport failure also keeps the last report read-only.
+    held.pop().fulfill(json=report)
+    page.get_by_text("worker · Stale host report", exact=False).wait_for()
+    assert dialog.locator('[data-action="pause"]').is_disabled()
+    page.keyboard.press("Escape")
+    with page.expect_request("**/api/overview"):
+        page.locator("#refresh").click()
+    held.pop().abort()
+    page.get_by_text("Refresh failed", exact=False).wait_for()
+    page.locator("#content .job-button").press("Enter")
+    assert dialog.locator('[data-action="pause"]').is_disabled()
+    delay = False
+    report["hosts"][0]["checked_at"] = later
     report["can_manage"] = False
     page.keyboard.press("Escape")
     page.locator("#refresh").click()
@@ -100,6 +145,24 @@ def exercise(chrome, width):
     page.keyboard.press("Escape")
     page.locator("#host").select_option("spare")
     page.get_by_text("No host reports available.").wait_for()
+    if width in (390, 1366):
+        stress_inventory(report)
+        page.locator("#query").fill("")
+        page.locator("#host").select_option("")
+        page.locator("#refresh").click()
+        page.get_by_text("2000 of 2000 jobs").wait_for()
+        for tab in ("overview", "timeline", "infrastructure", "intelligence", "agents", "jobs"):
+            page.locator(f'nav a[href="#{tab}"]').click()
+            page.locator(f'nav a[href="#{tab}"][aria-current]').wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
+            assert page.locator("#content *").count() < 4000, tab
+            if tab in ("timeline", "intelligence", "agents", "jobs"):
+                rows = page.locator("#content .job-button")
+                before = rows.count()
+                page.locator("[data-more]").first.click()
+                assert rows.count() == before + 30, tab
+        page.locator("#query").fill("backup-0249.service")
+        page.get_by_text("8 of 2000 jobs").wait_for()
     assert not errors, errors
     page.close()
 

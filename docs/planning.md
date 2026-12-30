@@ -57,6 +57,9 @@ that delay. A pause holds admission, and an uncertain result needs inspection.
 Never redirect a completion-relative timer to a short queue submission unit.
 A managed dependency must also be managed. Cycles are rejected. Dependencies
 require the latest request to have succeeded within the configured seconds.
+Freshness uses the service exit clock on the same boot. A late dispatcher
+poll cannot refresh old output. Missing exit evidence holds consumers until
+the next proven success. Cycles involving a protected timer are rejected.
 A dependency is never started implicitly. Use a receipt on its producer.
 
 ## Resource limits and feedback
@@ -67,6 +70,9 @@ A dependency is never started implicitly. Use a receipt on its producer.
 - `memory_mib` opts into a per-run reservation. The larger of this floor and
   125% of the largest of eight recent memory peaks is reserved. Running
   services reserve only the difference above their current allocation.
+  A new request held for a full day can probe again at the configured floor
+  if its previous peak is at least a day old. Set a realistic floor and retain
+  hard service limits. This does not start a failed job automatically.
   `reserve_mib` keeps room for the rest of the host. Existing
   `min_available_mib` still gates each start. CPU slots are explicit
   reservations against logical CPUs. Load per CPU uses one-minute load.

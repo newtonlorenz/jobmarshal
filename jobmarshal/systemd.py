@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -58,6 +59,10 @@ def managed(row):
         and row["Restart"] == "no"
         and row["RemainAfterExit"] == "no"
     )
+
+
+def monotonic_us():
+    return time.monotonic_ns() // 1000
 
 
 def boot():

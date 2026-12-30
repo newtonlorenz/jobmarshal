@@ -29,6 +29,9 @@ class Host:
         self.respond = True
         self.schedule = {}
 
+    def monotonic_us(self):
+        return max(int(unit.get("ExecMainExitTimestampMonotonic", 0)) for unit in self.data.values())
+
     def boot(self):
         return self.boot_id
 
@@ -329,6 +332,90 @@ class QueueTests(unittest.TestCase):
         self.tick(112)
         self.request(AUDIT, 130)
         self.assertIn("needs recent success", self.tick(130)[AUDIT]["reason"])
+
+    def test_removing_an_inflight_policy_drains_then_quarantines_without_replay(self):
+        self.request(AUDIT)
+        self.tick(100)
+        self.config = queue.policy({"jobs": {BACKUP: {}}})
+        self.request(BACKUP, 110)
+        self.assertIn("removed service", self.tick(200)[BACKUP]["reason"])
+        from jobmarshal import inventory
+        item = {"unit": BACKUP, "managed": True}
+        snapshot = queue.report(self.directory, self.config, 200, self.host)
+        inventory.apply_predictions(self.config, [item], snapshot, {}, 200)
+        self.assertEqual(item["shadow"]["decision"], "hold")
+        self.assertIn("waiting for removed service to settle", item["shadow"]["reasons"])
+        self.assertEqual(self.host.starts, [AUDIT])
+        self.host.finish(AUDIT)
+        self.assertEqual(self.tick(210)[AUDIT]["state"], "uncertain")
+        self.assertEqual(self.host.starts, [AUDIT, BACKUP])
+
+    def test_dependency_age_uses_exit_time_not_when_the_dispatcher_returns(self):
+        for elapsed in (59, 61, None):
+            with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as work:
+                self.directory = Path(work)
+                self.host = Host()
+                self.config = queue.policy({"jobs": {AUDIT: {"depends_on": {BACKUP: 60}}, BACKUP: {}}})
+                self.request(BACKUP)
+                self.request(AUDIT)
+                self.tick(100)
+                self.host.finish(BACKUP, duration=2)
+                finished = self.host.monotonic_us()
+                if elapsed is None:
+                    self.host.data[BACKUP].pop("ExecMainExitTimestampMonotonic")
+                self.host.monotonic_us = lambda: finished + (elapsed or 0) * 1_000_000
+                row = self.tick(102 + (elapsed or 0))[AUDIT]
+                self.assertEqual(row["state"], "starting" if elapsed == 59 else "queued")
+
+    def test_reservation_cycle_detected_even_when_timer_targets_are_aliases(self):
+        # Static validation cannot infer an alias from a timer's filename.
+        alias = queue.policy({"jobs": {BACKUP: {"reserve_before": {AUDIT_TIMER: 10}},
+                                       AUDIT: {"depends_on": {BACKUP: 30}}}})
+        forecast = dict(queue.admission_order(alias, {}, self.host.data, self.host.resources([]),
+                        {AUDIT_TIMER: {"next": 1000000000, "activates": IMPORT}}, 100, simultaneous=True))
+        self.assertEqual(forecast[BACKUP]["decision"], "eligible")
+        self.config = queue.policy({"jobs": {BACKUP: {"reserve_before": {"other.timer": 10}},
+                                            AUDIT: {"depends_on": {BACKUP: 30}}, IMPORT: {}}})
+        self.host.schedule["other.timer"] = {"next": 1000000000, "activates": "jobmarshal-request@" + AUDIT}
+        for name in (AUDIT, BACKUP, IMPORT):
+            self.request(name)
+        rows = self.tick(100)
+        self.assertIn("cyclic", rows[BACKUP]["reason"])
+        self.assertEqual(self.host.starts, [IMPORT])
+
+    def test_global_memory_reserve_and_peer_headroom_apply_together(self):
+        self.config = queue.policy({"reserve_mib": 1600, "jobs": {BACKUP: {}}})
+        self.request(BACKUP)
+        self.assertIn("predicted memory", self.tick(100)[BACKUP]["reason"])
+        self.config = queue.policy({"max_parallel": 2, "jobs": {
+            AUDIT: {"priority": 90, "lane": "io", "memory_mib": 800},
+            BACKUP: {"lane": "db", "memory_mib": 100, "min_available_mib": 750}}})
+        self.request(AUDIT)
+        self.assertIn("after reservations", self.tick(101)[BACKUP]["reason"])
+        self.assertEqual(self.host.starts, [AUDIT])
+
+    def test_oversized_memory_sample_expires_but_the_configured_floor_remains(self):
+        self.config = queue.policy({"jobs": {BACKUP: {"memory_mib": 128}}})
+        self.request(BACKUP)
+        self.tick(100)
+        self.host.data[BACKUP]["MemoryPeak"] = str(900 * 1048576)
+        self.host.finish(BACKUP, result="oom-kill")
+        self.tick(140)
+        self.request(BACKUP, 150)
+        self.assertIn("predicted memory", self.tick(150)[BACKUP]["reason"])
+        self.host.free = 127
+        self.assertIn("predicted memory", self.tick(86550)[BACKUP]["reason"])
+        self.host.free = 1024
+        self.config = queue.policy({"max_parallel": 2, "jobs": {
+            BACKUP: {"memory_mib": 128}, AUDIT: {"lane": "io", "memory_mib": 256}}})
+        self.request(AUDIT, 86551)
+        snapshot = queue.report(self.directory, self.config, 86551, self.host)
+        plan = dict(queue.admission_order(self.config, snapshot["jobs"], snapshot["units"],
+                                         snapshot["resources"], {}, 86551, simultaneous=True))
+        self.assertEqual(plan[BACKUP]["decision"], "eligible")
+        self.assertEqual(plan[AUDIT]["decision"], "hold")
+        self.assertEqual(self.tick(86551)[BACKUP]["state"], "starting")
+        self.assertEqual(self.host.starts, [BACKUP, BACKUP])
 
     def test_shadow_policy_cannot_dispatch_or_interfere_with_live_queue(self):
         self.config = queue.policy({"jobs": {AUDIT: {}}, "shadow_jobs": {BACKUP: {"priority": 100}}})
