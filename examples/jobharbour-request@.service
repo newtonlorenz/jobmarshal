@@ -1,9 +1,9 @@
 [Unit]
-Description=Queue %I.service for Jobharbour
+Description=Queue %i.service for Jobharbour
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/jobharbour request %I.service
+ExecStart=/usr/local/bin/jobharbour request %i.service
 StateDirectory=jobharbour
 StateDirectoryMode=0700
 TimeoutStartSec=45s

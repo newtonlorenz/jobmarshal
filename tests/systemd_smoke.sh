@@ -2,13 +2,15 @@
 # Run as root on the disposable Linux CI VM with a system manager.
 set -eu
 binary=${1:?Supply the absolute path to the built executable}
-work=$(mktemp -d)
+work=$(mktemp -d /run/jobharbour-smoke.XXXXXX)
 job=jobharbour-smoke.service
 blocker=jobharbour-smoke-blocker.service
 anchor=jobharbour-smoke-anchor.timer
+request="jobharbour-request@$job"
+template=jobharbour-request@.service
 cleanup() {
-    systemctl stop "$anchor" "$job" "$blocker" || true
-    rm -f "/run/systemd/system/$job" "/run/systemd/system/$blocker" "/run/systemd/system/$anchor"
+    systemctl stop "$anchor" "$request" "$job" "$blocker" || true
+    rm -f "/run/systemd/system/$job" "/run/systemd/system/$blocker" "/run/systemd/system/$anchor" "/run/systemd/system/$template"
     systemctl daemon-reload
     rm -rf "$work"
 }
@@ -28,8 +30,9 @@ cat > "/run/systemd/system/$anchor" <<UNIT
 [Unit]
 Before=$job
 [Timer]
-OnActiveSec=1d
-Unit=$blocker
+OnActiveSec=1s
+AccuracySec=100ms
+Unit=$request
 UNIT
 cat > "$work/config.json" <<CONFIG
 {"jobs":{"$job":{"block_units":["$blocker"]}}}
@@ -37,9 +40,26 @@ CONFIG
 run() {
     "$binary" --config "$work/config.json" --state-dir "$work/state" "$@"
 }
+install -m 755 "$binary" "$work/jobharbour"
+cat > "$work/submit" <<WRAPPER
+#!/bin/sh
+exec $work/jobharbour --config $work/config.json --state-dir $work/state "\$@"
+WRAPPER
+chmod 755 "$work/submit"
+sed -e "s|/usr/local/bin/jobharbour|$work/submit|" -e '/^StateDirectory/d' \
+    examples/jobharbour-request@.service > "/run/systemd/system/$template"
+printf 'ReadWritePaths=%s\n' "$work" >> "/run/systemd/system/$template"
 systemctl daemon-reload
-systemctl start "$anchor" "$blocker"
-run request "$job"
+systemctl start "$blocker"
+systemctl start "$anchor"
+for attempt in 1 2 3 4 5; do
+    test ! -f "$work/state/queue.json" || break
+    sleep 1
+done
+if ! test -f "$work/state/queue.json"; then
+    journalctl -u "$request" --no-pager -n 12
+    exit 1
+fi
 run tick | python3 -c 'import json,sys; assert "protected unit" in next(iter(json.load(sys.stdin).values()))["reason"]'
 test ! -e "$work/ran"
 systemctl stop "$blocker"
