@@ -5,9 +5,9 @@ import sys
 from pathlib import Path
 
 if sys.version_info < (3, 10):
-    sys.exit("Jobharbour requires Python 3.10 or later.")
+    sys.exit("JobMarshal requires Python 3.10 or later.")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from jobharbour.__main__ import main
+from jobmarshal.__main__ import main
 
 sys.exit(main())

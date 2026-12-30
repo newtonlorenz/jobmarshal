@@ -1,12 +1,11 @@
 [Unit]
-Description=Admit queued jobs to systemd
+Description=Queue %i.service for JobMarshal
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/jobharbour tick --quiet
-StateDirectory=jobharbour
+ExecStart=/usr/local/bin/jobmarshal request %i.service
+StateDirectory=jobmarshal
 StateDirectoryMode=0700
-RuntimeMaxSec=45s
 TimeoutStartSec=45s
 NoNewPrivileges=yes
 ProtectSystem=strict

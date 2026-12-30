@@ -3,7 +3,7 @@ import subprocess
 import sys
 import unittest
 
-from jobharbour.agent import assess
+from jobmarshal.agent import assess
 
 
 class AgentCheck(unittest.TestCase):
@@ -12,11 +12,11 @@ class AgentCheck(unittest.TestCase):
         self.job = {
             "unit": self.unit, "managed": True, "state": "scheduled", "queue": {},
             "systemd": {"LoadState": "loaded", "Type": "oneshot", "Restart": "no", "RemainAfterExit": "no"},
-            "timers": [{"unit": "backup.timer", "target": "jobharbour-request@backup.service", "active": "active"}],
+            "timers": [{"unit": "backup.timer", "target": "jobmarshal-request@backup.service", "active": "active"}],
         }
         self.dispatcher = {
-            "unit": "jobharbour.service", "managed": False, "state": "scheduled",
-            "timers": [{"unit": "jobharbour.timer", "active": "active"}],
+            "unit": "jobmarshal.service", "managed": False, "state": "scheduled",
+            "timers": [{"unit": "jobmarshal.timer", "active": "active"}],
         }
         self.snapshot = {"host": "worker", "checked_at": 2000, "jobs": [self.dispatcher, self.job]}
 
@@ -61,8 +61,18 @@ class AgentCheck(unittest.TestCase):
         self.job["managed"] = False
         self.assertIn({"unit": self.unit, "problem": "expected_job_unmanaged"}, self.check()["issues"])
 
+    def test_legacy_dispatcher_requires_opt_in_and_matching_request_units(self):
+        self.dispatcher["unit"] = "jobharbour.service"
+        self.dispatcher["timers"][0]["unit"] = "jobharbour.timer"
+        self.job["timers"][0]["target"] = "jobharbour-request@backup.service"
+        self.assertTrue(self.check()["issues"])
+        self.assertEqual(assess(self.snapshot, [self.unit], 600, legacy=True)["issues"], [])
+        self.job["timers"][0]["target"] = "jobmarshal-request@backup.service"
+        result = assess(self.snapshot, [self.unit], 600, legacy=True)
+        self.assertIn("bypasses_queue", {issue["problem"] for issue in result["issues"]})
+
     def test_unavailable_input_is_machine_readable_and_distinct(self):
-        process = subprocess.run([sys.executable, "-m", "jobharbour", "agent-check", "--host=-bad"],
+        process = subprocess.run([sys.executable, "-m", "jobmarshal", "agent-check", "--host=-bad"],
                                  capture_output=True, text=True)
         self.assertEqual(process.returncode, 2)
         self.assertIsNone(json.loads(process.stdout)["issues"])
@@ -84,7 +94,7 @@ class History(unittest.TestCase):
                                    "at": self.now + offset, "attempt": attempt})
 
     def observe(self, offset=0):
-        from jobharbour.history import observe
+        from jobmarshal.history import observe
         return observe(self.directory, {"host": "node", "checked_at": self.now + offset,
                                         "jobs": [self.job]})["work.service"]
 

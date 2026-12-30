@@ -165,7 +165,7 @@ function detail(job) {
     definition.append(el("dt", name), desc);
   };
   term("Host", job.host);
-  term("Control", job.managed ? (job.queue.paused ? "Jobharbour · paused" : "Jobharbour · automatic") : "Systemd");
+  term("Control", job.managed ? (job.queue.paused ? "JobMarshal · paused" : "JobMarshal · automatic") : "Systemd");
   term("Cadence", job.timers.flatMap((timer) => timer.cadence.map((spec) =>
     spec.kind === "OnCalendar" ? spec.value : `${spec.value} · ${({
       OnBoot: "after boot", OnStartup: "after startup", OnActive: "after timer activation",
@@ -283,7 +283,7 @@ async function act(action, job) {
   try {
     const response = await fetch("/api/action", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Jobharbour-Token": data.token },
+      headers: { "Content-Type": "application/json", "X-JobMarshal-Token": data.token },
       body: JSON.stringify({ action, host: job.host, unit: job.unit }),
     });
     const output = await response.json();

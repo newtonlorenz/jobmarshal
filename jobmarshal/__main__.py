@@ -32,8 +32,8 @@ def github(repository, workflow, limit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--config", type=Path, default=Path("/etc/jobharbour/config.json"))
-    parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobharbour"))
+    parser.add_argument("--config", type=Path, default=Path("/etc/jobmarshal/config.json"))
+    parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobmarshal"))
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("request", "resolve", "pause", "resume"):
         command = commands.add_parser(name)
@@ -59,7 +59,11 @@ def main():
     ui.add_argument("--github", metavar="OWNER/REPO", help="include recent Actions runs using local gh")
     ui.add_argument("--workflow", help="limit Actions runs to one workflow")
     ui.add_argument("--port", type=int, default=0, help="local loopback port (default: choose an unused port)")
+    for command in (agent, ui):
+        command.add_argument("--legacy-host", action="store_true", help="use the Jobharbour 0.3 remote CLI")
     args = parser.parse_args()
+    if getattr(args, "legacy_host", False) and not args.host:
+        parser.error("--legacy-host requires --host")
     now = int(time.time())
     try:
         if args.command == "agent-check":
@@ -69,11 +73,11 @@ def main():
             if args.host is not None:
                 if not HOST_ALIAS.fullmatch(args.host):
                     raise ValueError("use a simple SSH host alias")
-                snapshot = ssh(args.host, "inventory")
+                snapshot = ssh(args.host, "inventory", legacy=args.legacy_host)
             else:
                 config = queue.policy(json.loads(args.config.read_text()))
                 snapshot = inventory.collect(args.state_dir, config, now)
-            advice = assess(snapshot, args.expect, args.max_wait)
+            advice = assess(snapshot, args.expect, args.max_wait, legacy=args.legacy_host)
             if args.history:
                 from .history import observe
                 advice["history"] = observe(args.history, snapshot)
@@ -108,7 +112,7 @@ def main():
         if args.command == "agent-check":
             print(json.dumps({"error": "inventory or assessment unavailable", "issues": None}))
             return 2
-        print(f"jobharbour: {error}", file=sys.stderr)
+        print(f"jobmarshal: {error}", file=sys.stderr)
         return 1
     return 0
 

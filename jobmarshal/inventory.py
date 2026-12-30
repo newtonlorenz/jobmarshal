@@ -11,7 +11,7 @@ TIMER_PROPERTIES = ("Id", "Description", "Unit", "ActiveState", "UnitFileState",
                     "TimersCalendar", "TimersMonotonic", "RandomizedDelayUSec")
 SERVICE_PROPERTIES = (*systemd.PROPERTIES, "Description", "Transient", "ExecMainStartTimestamp", "ExecMainExitTimestamp")
 SCHEDULE = re.compile(r"{ (On\w+?)=(.*?) ; next_elapse=")
-TIMER_REQUEST = "jobharbour-request@"
+TIMER_REQUEST = "jobmarshal-request@"
 
 
 def identifiers(output):

@@ -22,7 +22,7 @@ def action(row, now, max_wait):
         ready = row.get("retry_at", row["requested_at"])
         if now - ready >= max_wait:
             return "inspect_wait", "Check the blocking condition and dispatcher. Do not bypass the queue."
-        return "wait", "Jobharbour will recheck eligibility. Do not submit a duplicate."
+        return "wait", "JobMarshal will recheck eligibility. Do not submit a duplicate."
     if state == "succeeded":
         return "verify_output", "The service exited successfully. Verify the workload's own completion receipt."
     if state == "idle":
@@ -30,7 +30,9 @@ def action(row, now, max_wait):
     raise ValueError("unrecognised queue state")
 
 
-def assess(snapshot, expected, max_wait):
+def assess(snapshot, expected, max_wait, *, legacy=False):
+    name = "jobharbour" if legacy else "jobmarshal"
+    request_prefix = "jobharbour-request@" if legacy else TIMER_REQUEST
     if max_wait < 1:
         raise ValueError("max-wait must be positive")
     now = snapshot["checked_at"]
@@ -38,12 +40,12 @@ def assess(snapshot, expected, max_wait):
     managed = {name: job for name, job in jobs.items() if job["managed"]}
     issues = []
     decisions = []
-    dispatcher = jobs.get("jobharbour.service", {})
-    if not any(t["unit"] == "jobharbour.timer" and t["active"] == "active"
+    dispatcher = jobs.get(f"{name}.service", {})
+    if not any(t["unit"] == f"{name}.timer" and t["active"] == "active"
                for t in dispatcher.get("timers", [])):
-        issues.append({"unit": "jobharbour.timer", "problem": "dispatcher_timer_inactive"})
+        issues.append({"unit": f"{name}.timer", "problem": "dispatcher_timer_inactive"})
     if dispatcher.get("state") == "failed":
-        issues.append({"unit": "jobharbour.service", "problem": "dispatcher_failed"})
+        issues.append({"unit": f"{name}.service", "problem": "dispatcher_failed"})
     for unit in sorted(set(expected) - managed.keys()):
         issues.append({"unit": unit, "problem": "expected_job_unmanaged"})
     for unit, job in sorted(managed.items()):
@@ -53,9 +55,9 @@ def assess(snapshot, expected, max_wait):
         if job["state"] == "failed" and row.get("state", "idle") in {"idle", "succeeded"}:
             issues.append({"unit": unit, "problem": "untracked_service_failure"})
         for timer in job["timers"]:
-            if timer["active"] == "active" and timer["target"] != TIMER_REQUEST + unit:
+            if timer["active"] == "active" and timer["target"] != request_prefix + unit:
                 issues.append({"unit": timer["unit"], "problem": "bypasses_queue"})
-        if unit in expected and not any(t["active"] == "active" and t["target"] == TIMER_REQUEST + unit
+        if unit in expected and not any(t["active"] == "active" and t["target"] == request_prefix + unit
                                         for t in job["timers"]):
             issues.append({"unit": unit, "problem": "no_active_request_timer"})
         code, message = action(row, now, max_wait)

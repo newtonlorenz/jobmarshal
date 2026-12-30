@@ -2,12 +2,12 @@
 # Run as root on the disposable Linux CI VM with a system manager.
 set -eu
 binary=${1:?Supply the absolute path to the built executable}
-work=$(mktemp -d /run/jobharbour-smoke.XXXXXX)
-job=jobharbour-smoke.service
-blocker=jobharbour-smoke-blocker.service
-anchor=jobharbour-smoke-anchor.timer
-request="jobharbour-request@$job"
-template=jobharbour-request@.service
+work=$(mktemp -d /run/jobmarshal-smoke.XXXXXX)
+job=jobmarshal-smoke.service
+blocker=jobmarshal-smoke-blocker.service
+anchor=jobmarshal-smoke-anchor.timer
+request="jobmarshal-request@$job"
+template=jobmarshal-request@.service
 cleanup() {
     systemctl stop "$anchor" "$request" "$job" "$blocker" || true
     rm -f "/run/systemd/system/$job" "/run/systemd/system/$blocker" "/run/systemd/system/$anchor" "/run/systemd/system/$template"
@@ -40,14 +40,14 @@ CONFIG
 run() {
     "$binary" --config "$work/config.json" --state-dir "$work/state" "$@"
 }
-install -m 755 "$binary" "$work/jobharbour"
+install -m 755 "$binary" "$work/jobmarshal"
 cat > "$work/submit" <<WRAPPER
 #!/bin/sh
-exec $work/jobharbour --config $work/config.json --state-dir $work/state "\$@"
+exec $work/jobmarshal --config $work/config.json --state-dir $work/state "\$@"
 WRAPPER
 chmod 755 "$work/submit"
-sed -e "s|/usr/local/bin/jobharbour|$work/submit|" -e '/^StateDirectory/d' \
-    examples/jobharbour-request@.service > "/run/systemd/system/$template"
+sed -e "s|/usr/local/bin/jobmarshal|$work/submit|" -e '/^StateDirectory/d' \
+    examples/jobmarshal-request@.service > "/run/systemd/system/$template"
 printf 'ReadWritePaths=%s\n' "$work" >> "/run/systemd/system/$template"
 systemctl daemon-reload
 systemctl start "$blocker"
@@ -68,7 +68,7 @@ for attempt in 1 2 3 4 5; do
     run tick > "$work/result.json"
     if python3 -c 'import json,sys; sys.exit(next(iter(json.load(sys.stdin).values()))["state"] != "succeeded")' < "$work/result.json"; then
         test -f "$work/ran"
-        run inventory | python3 -c 'import json,sys; jobs=json.load(sys.stdin)["jobs"]; assert any(job["unit"] == "jobharbour-smoke.service" and job["managed"] and job["timers"] for job in jobs)'
+        run inventory | python3 -c 'import json,sys; jobs=json.load(sys.stdin)["jobs"]; assert any(job["unit"] == "jobmarshal-smoke.service" and job["managed"] and job["timers"] for job in jobs)'
         exit 0
     fi
     sleep 1

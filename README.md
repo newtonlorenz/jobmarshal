@@ -1,27 +1,43 @@
-# Jobharbour
+# JobMarshal
 
-Jobharbour queues Linux batch jobs that already run as systemd services. An
+JobMarshal queues Linux batch jobs that already run as systemd services. An
 operator can see whether a job is waiting for another unit, a shared lock,
 memory headroom or disk space. When conditions clear, systemd starts the
 existing service under its configured account and resource limits.
 
 ## Quick start on macOS or Linux
 
-From a checkout of this repository, package and install the operator CLI
-with npm. Python 3.10+ must be on your path. This package provides the same Python CLI and
-web assets with no npm dependencies, installation scripts or background
-services. GitHub Actions reporting also uses your local GitHub CLI login.
+Download the npm archive and checksum file from the
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.4.0).
+The CLI uses Python 3.10+ from your path. It has no npm dependencies or
+installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-archive=$(npm pack --silent --ignore-scripts)
-npm install -g --offline --ignore-scripts "./$archive"
-jobharbour --version
-jobharbour github OWNER/REPO --limit 10
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.4.0
+curl -fLO "$base/jobmarshal-0.4.0.tgz"
+curl -fLO "$base/SHA256SUMS"
+grep '  jobmarshal-0.4.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.4.0.tgz
+jobmarshal --version
+jobmarshal github OWNER/REPO --limit 10
 ```
 
-You can also build `jobharbour.pyz` from source and run it with Python.
+You can also build `jobmarshal.pyz` from source and run it with Python.
 Use the Linux installation below to start managing jobs. Keep a system
 dispatcher on a trusted, root-owned installation separate from your npm prefix.
+
+## Existing Jobharbour installations
+
+Keep your existing dispatcher, timer targets, policy and queue in place.
+Use the new operator with the old host by adding `--legacy-host` to
+`agent-check` or `dashboard`. This applies to every SSH alias in the command.
+Remote management stays on the same host executable. No action gets repeated
+on a second executable. Do not start a parallel dispatcher for the same jobs.
+
+```sh
+jobmarshal agent-check --host build-worker --legacy-host --expect example-backup.service
+jobmarshal dashboard --host build-worker --legacy-host
+```
 
 ## Linux dispatcher
 
@@ -29,24 +45,24 @@ Use a tagged release of the source on a Linux host with Python 3.10+ and
 systemd. The single-file executable needs no Python dependencies.
 
 ```sh
-./build.sh /tmp/jobharbour.pyz
-sudo install -m 755 /tmp/jobharbour.pyz /usr/local/bin/jobharbour
-sudo install -d -m 755 /etc/jobharbour
-sudo install -m 644 examples/config.json /etc/jobharbour/config.json
+./build.sh /tmp/jobmarshal.pyz
+sudo install -m 755 /tmp/jobmarshal.pyz /usr/local/bin/jobmarshal
+sudo install -d -m 755 /etc/jobmarshal
+sudo install -m 644 examples/config.json /etc/jobmarshal/config.json
 # Edit the copy to name your existing services and set their admission rules.
-sudo jobharbour check
-sudo install -m 644 examples/jobharbour{.service,.timer,-request@.service} /etc/systemd/system/
-sudo systemctl edit jobharbour.timer
+sudo jobmarshal check
+sudo install -m 644 examples/jobmarshal{.service,.timer,-request@.service} /etc/systemd/system/
+sudo systemctl edit jobmarshal.timer
 # Add [Unit] and Before=example-backup.service on the following line.
 sudo systemctl daemon-reload
-sudo systemctl enable --now jobharbour.timer
+sudo systemctl enable --now jobmarshal.timer
 ```
 
 A managed service must use `Type=oneshot`, `Restart=no` and
-`RemainAfterExit=no`. Let Jobharbour be its sole starter so it can reliably
+`RemainAfterExit=no`. Let JobMarshal be its sole starter so it can reliably
 attribute the systemd result to the queued request. For a service called
 `example-backup.service`, update its existing timer's target to
-`Unit=jobharbour-request@example-backup.service` in a `[Timer]` drop-in.
+`Unit=jobmarshal-request@example-backup.service` in a `[Timer]` drop-in.
 If the base timer already declares `Unit=`, update that assignment in
 the timer you maintain. systemd keeps the earlier explicit target instead
 of replacing it with a second assignment in a drop-in.
@@ -58,10 +74,10 @@ dispatcher. Keep the original schedule and persistence settings. Reload systemd 
 restart the timer to apply its new target. Repeat for each opted-in job.
 
 ```sh
-sudo jobharbour request example-backup.service
-sudo jobharbour report
+sudo jobmarshal request example-backup.service
+sudo jobmarshal report
 gh auth status
-jobharbour github OWNER/REPO --workflow ci.yml
+jobmarshal github OWNER/REPO --workflow ci.yml
 ```
 
 The GitHub command reads recent Actions runs using the operator's existing
@@ -94,10 +110,10 @@ and cancellation policies.
   eight successful runs plus a 25% margin. The configured minimum still
   applies on a new installation or after fast runs.
 - The queue and the last request per service live under
-  `/var/lib/jobharbour`, written atomically. If a reboot or missing start
+  `/var/lib/jobmarshal`, written atomically. If a reboot or missing start
   receipt makes it impossible to tell whether a dispatch ran, the request
   becomes `uncertain`. Inspect the unit journal and its own output before
-  explicitly requeuing it with `sudo jobharbour resolve example-backup.service`.
+  explicitly requeuing it with `sudo jobmarshal resolve example-backup.service`.
   Queued work survives a reboot.
 
 The timer submits work to existing units. Routine starts require a system
@@ -114,37 +130,37 @@ timer. Remove that job from the policy after checking the queue.
 
 ```sh
 python3 -m unittest discover -s tests -v
-./build.sh /tmp/jobharbour.pyz
-/tmp/jobharbour.pyz --config examples/config.json check
+./build.sh /tmp/jobmarshal.pyz
+/tmp/jobmarshal.pyz --config examples/config.json check
 ```
 
 ## Dashboard
 
-Run Jobharbour on your workstation and open the private loopback URL it prints.
+Run JobMarshal on your workstation and open the private loopback URL it prints.
 
 ```sh
-jobharbour dashboard --host build-worker --host production --github OWNER/REPO
-jobharbour dashboard --host build-worker --manage
+jobmarshal dashboard --host build-worker --host production --github OWNER/REPO
+jobmarshal dashboard --host build-worker --manage
 ```
 
 The dashboard uses SSH aliases already configured for your account. Each remote
-Linux host needs the current Jobharbour executable at
-`/usr/local/bin/jobharbour`, systemd with JSON timer reporting, and existing
-non-interactive sudo access to the Jobharbour subcommands you use. GitHub Actions
+Linux host needs the current JobMarshal executable at
+`/usr/local/bin/jobmarshal`, systemd with JSON timer reporting, and existing
+non-interactive sudo access to the JobMarshal subcommands you use. GitHub Actions
 uses the workstation's existing `gh` login. Omit `--host` to read the local
-Linux systemd manager and the local Jobharbour policy.
+Linux systemd manager and the local JobMarshal policy.
 
 The inventory combines systemd's installed service timers, running and failed
-services, and the jobs in the Jobharbour policy. It shows descriptions,
+services, and the jobs in the JobMarshal policy. It shows descriptions,
 calendar and interval rules, triggers and queue decisions. GitHub Actions
 runs are read-only. An elapsed timer indicates that a request or job was
-triggered. Jobharbour reports the managed service's run result separately.
+triggered. JobMarshal reports the managed service's run result separately.
 
 Management is opt-in. The dashboard can queue a managed service, pause future
 starts and resume automatic admission. New timer requests still coalesce
 while paused. An uncertain dispatch can be requeued explicitly after
 inspection. Running jobs finish under systemd. The same controls are available
-through `jobharbour pause UNIT`, `jobharbour resume UNIT` and the existing
+through `jobmarshal pause UNIT`, `jobmarshal resume UNIT` and the existing
 `request` and `resolve` commands.
 
 Keep the printed link private. The dashboard binds to loopback and exchanges
@@ -153,7 +169,7 @@ and use SSH for remote hosts.
 
 ## Agent feedback
 
-`sudo jobharbour feedback --limit 50` returns the latest admission decisions
+`sudo jobmarshal feedback --limit 50` returns the latest admission decisions
 as JSON for a local watchdog, runbook agent or SSH consumer. Events describe
 queueing, holds, dispatch, retry, pause and completion. Deduplicate using
 the service name and its `sequence` counter from the same host. The last 32
@@ -171,13 +187,13 @@ Use the operator CLI as a read-only check in a monitoring or agent workflow.
 The remote host only needs the 0.3 inventory interface.
 
 ```sh
-jobharbour agent-check --host build-worker --expect example-backup.service --max-wait 3600
+jobmarshal agent-check --host build-worker --expect example-backup.service --max-wait 3600
 ```
 
 Omit `--host` for local checks. Repeat `--expect` for each service that must
-have an active Jobharbour request timer. All managed services are inspected,
+have an active JobMarshal request timer. All managed services are inspected,
 including those queued only by hand. The command assumes the standard
-`jobharbour.timer` dispatcher. It prints JSON and exits with one of these codes.
+`jobmarshal.timer` dispatcher. It prints JSON and exits with one of these codes.
 
 - **0** means no intervention is indicated. Follow the individual decisions.
   Wait for eligible work, respect pauses and verify workload receipts after
@@ -200,8 +216,8 @@ starts, stops or retries a service.
 Run this check regularly from one operator account. Keep the directory private.
 
 ```sh
-jobharbour agent-check --host build-worker --expect example-backup.service \
-  --history "$HOME/.local/state/jobharbour"
+jobmarshal agent-check --host build-worker --expect example-backup.service \
+  --history "$HOME/.local/state/jobmarshal"
 ```
 
 Each service has two rolling seven-day windows grouped by original request

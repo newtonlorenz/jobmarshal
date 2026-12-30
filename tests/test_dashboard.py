@@ -7,9 +7,9 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from jobharbour.dashboard import Handler, Operator
-from jobharbour.inventory import cadence, description
-from jobharbour.queue import locked
+from jobmarshal.dashboard import Handler, Operator
+from jobmarshal.inventory import cadence, description
+from jobmarshal.queue import locked
 
 
 class DashboardHTTP(unittest.TestCase):
@@ -42,7 +42,7 @@ class DashboardHTTP(unittest.TestCase):
 
     def valid_headers(self):
         return {"Origin": f"http://{self.server.local_host}", "Content-Type": "application/json",
-                "Cookie": f"jobharbour={self.operator.session}", "X-Jobharbour-Token": self.operator.token}
+                "Cookie": f"jobmarshal={self.operator.session}", "X-JobMarshal-Token": self.operator.token}
 
     def test_assets_and_local_host_guard(self):
         self.assertEqual(self.call("GET", "/")[0], 403)
@@ -55,7 +55,7 @@ class DashboardHTTP(unittest.TestCase):
     def test_manual_actions_require_local_origin_token_and_manage_mode(self):
         action = {"action": "pause", "host": "local", "unit": "copy-check.service"}
         valid = self.valid_headers()
-        for rejected in ({"Origin": "https://untrusted.test"}, {"X-Jobharbour-Token": "invalid"}, {"Cookie": ""}):
+        for rejected in ({"Origin": "https://untrusted.test"}, {"X-JobMarshal-Token": "invalid"}, {"Cookie": ""}):
             self.assertEqual(self.call("POST", "/api/action", {**valid, **rejected}, action)[0], 403)
         self.operator.manage = False
         self.assertEqual(self.call("POST", "/api/action", valid, action)[0], 403)

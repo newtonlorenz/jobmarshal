@@ -23,15 +23,16 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
 CONTENT_POLICY = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
 
 
-def ssh(host, *command):
+def ssh(host, *command, legacy=False):
+    executable = "/usr/local/bin/jobharbour" if legacy else "/usr/local/bin/jobmarshal"
     call = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host,
-            shlex.join(("sudo", "-n", "/usr/local/bin/jobharbour", *command)))
+            shlex.join(("sudo", "-n", executable, *command)))
     try:
         return json.loads(subprocess.check_output(call, text=True, timeout=30, stderr=subprocess.PIPE))
     except subprocess.CalledProcessError as error:
         # Keep remote command output from entering the browser. The operator can inspect their SSH session.
-        print(f"jobharbour: {host}: {error.stderr.strip()[:400]}", file=sys.stderr, flush=True)
-        raise ValueError(f"{host} could not run Jobharbour. Check SSH, sudo and its installed version.") from None
+        print(f"jobmarshal: {host}: {error.stderr.strip()[:400]}", file=sys.stderr, flush=True)
+        raise ValueError(f"{host} could not run JobMarshal. Check SSH, sudo and its installed version.") from None
 
 
 class Operator:
@@ -52,7 +53,7 @@ class Operator:
     def read_host(self, name):
         try:
             if self.remote:
-                return {"name": name, **ssh(name, "inventory")}
+                return {"name": name, **ssh(name, "inventory", legacy=self.args.legacy_host)}
             return {"name": name, **inventory.collect(self.args.state_dir, self.policy())}
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return {"name": name, "error": str(error)}
@@ -81,7 +82,7 @@ class Operator:
                 or not queue.UNIT.fullmatch(unit) or not unit.endswith(".service")):
             raise ValueError("invalid action target")
         if self.remote:
-            return ssh(host, action, unit)
+            return ssh(host, action, unit, legacy=self.args.legacy_host)
         jobs = self.policy()["jobs"]
         if action in {"pause", "resume"}:
             return queue.set_paused(self.args.state_dir, jobs, unit, action == "pause")
@@ -109,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def authorised(self):
         cookies = SimpleCookie(self.headers.get("Cookie", ""))
-        session = cookies.get("jobharbour")
+        session = cookies.get("jobmarshal")
         return session is not None and hmac.compare_digest(session.value.encode(), self.server.operator.session.encode())
 
     def do_GET(self):
@@ -118,16 +119,16 @@ class Handler(BaseHTTPRequestHandler):
         elif hmac.compare_digest(self.path.encode(), f"/session/{self.server.operator.session}".encode()):
             self.send_response(303)
             self.send_header("Location", "/")
-            self.send_header("Set-Cookie", f"jobharbour={self.server.operator.session}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", f"jobmarshal={self.server.operator.session}; Path=/; HttpOnly; SameSite=Strict")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", "0")
             self.end_headers()
         elif not self.authorised():
-            self.send(403, {"error": "open the private dashboard link printed by Jobharbour"})
+            self.send(403, {"error": "open the private dashboard link printed by JobMarshal"})
         elif self.path in ASSETS:
             name, mime = ASSETS[self.path]
-            self.send(200, files("jobharbour").joinpath("web", name).read_bytes(), mime)
+            self.send(200, files("jobmarshal").joinpath("web", name).read_bytes(), mime)
         elif self.path == "/api/overview":
             self.send(200, self.server.operator.overview())
         else:
@@ -135,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         operator = self.server.operator
-        token = self.headers.get("X-Jobharbour-Token", "")
+        token = self.headers.get("X-JobMarshal-Token", "")
         if (not self.valid_host() or not self.authorised() or not operator.manage
                 or self.headers.get("Origin") != f"http://{self.server.local_host}"
                 or not hmac.compare_digest(token.encode(), operator.token.encode())):
@@ -159,7 +160,7 @@ def serve(args, github):
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.operator = Operator(args, github)
         server.local_host = f"127.0.0.1:{server.server_port}"
-        print(f"Jobharbour dashboard: http://{server.local_host}/session/{server.operator.session}", flush=True)
+        print(f"JobMarshal dashboard: http://{server.local_host}/session/{server.operator.session}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

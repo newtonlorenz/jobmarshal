@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from jobharbour import queue, systemd
+from jobmarshal import queue, systemd
 
 
 BACKUP = "backup.service"
