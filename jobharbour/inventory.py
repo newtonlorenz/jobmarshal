@@ -1,6 +1,5 @@
 """Discover systemd jobs and associate timer triggers with their work."""
 
-import json
 import re
 import socket
 import time
@@ -54,9 +53,7 @@ def description(row):
 def collect(directory, config, now=None):
     now = int(time.time()) if now is None else now
     snapshot = queue.report(directory, config, now)
-    schedule = {
-        row["unit"]: row for row in json.loads(systemd.systemctl("list-timers", "--all", "--output=json"))
-    }
+    schedule = systemd.timers()
     names = identifiers(systemd.systemctl("list-unit-files", "--type=timer", "--no-legend", "--plain"))
     # Templates alone have no schedule. The running instances are in list-timers.
     names = {name for name in names | schedule.keys() if queue.UNIT.fullmatch(name) and not name.endswith("@.timer")}

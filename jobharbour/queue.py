@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -16,7 +17,7 @@ UNIT = re.compile(r"[a-zA-Z0-9_.@:-]+\.(?:service|scope|timer)")
 RUNNING = {"starting", "running"}
 TERMINAL = {"succeeded", "failed"}
 PROTECTION = {"block_units": [], "locks": [], "min_free_mib": {},
-              "min_available_mib": 0, "max_memory_full_avg60": None}
+              "min_available_mib": 0, "max_memory_full_avg60": None, "reserve_before": {}}
 JOB_DEFAULTS = {**PROTECTION, "priority": 50, "retry_exit_codes": [],
                 "max_attempts": 1, "retry_delay_seconds": 300}
 
@@ -60,6 +61,9 @@ def policy(settings):
             or not all(absolute_path(p) for p in job["locks"])
             or not isinstance(job["min_free_mib"], dict)
             or not all(absolute_path(p) and integer(n, 1, 10**12) for p, n in job["min_free_mib"].items())
+            or not isinstance(job["reserve_before"], dict)
+            or not all(unit_list([timer]) and timer.endswith(".timer") and integer(seconds, 1, 86400)
+                       for timer, seconds in job["reserve_before"].items())
             or not integer(job["min_available_mib"], 0, 10**9)
             or not (job["max_memory_full_avg60"] is None or number(job["max_memory_full_avg60"], 0, 100))
             or not integer(job["priority"], 0, 100)
@@ -109,6 +113,31 @@ def locked(directory):
         yield path, state
 
 
+def record(unit, row, now):
+    events = row.setdefault("events", [])
+    event = {
+        "unit": unit,
+        "state": row["state"],
+        "paused": row.get("paused", False),
+        "reason": row.get("reason"),
+        "attempt": row.get("attempts", 0),
+        "retry_at": row.get("retry_at"),
+        "exit_status": row.get("exit_status"),
+        "result": row.get("result"),
+    }
+    if events and all(events[-1].get(key) == value for key, value in event.items()):
+        return
+    sequence = events[-1]["sequence"] + 1 if events else 1
+    events.append({**event, "at": now, "sequence": sequence})
+    del events[:-32]
+
+
+def feedback(directory, limit=50):
+    with locked(directory) as (_, state):
+        events = [event for row in state.values() for event in row.get("events", [])]
+        return sorted(events, key=lambda event: (event["at"], event["unit"], event["sequence"]))[-limit:]
+
+
 def request(directory, jobs, unit, now, resolve=False):
     if unit not in jobs:
         raise ValueError(f"service is not managed: {unit}")
@@ -119,13 +148,15 @@ def request(directory, jobs, unit, now, resolve=False):
         if row and row["state"] not in TERMINAL | {"idle"} and not resolve:
             return row
         state[unit] = {"state": "queued", "requested_at": now, "attempts": 0}
-        if row and row.get("paused"):
-            state[unit]["paused"] = True
+        for field in ("paused", "last_run", "events", "successful_durations"):
+            if row and field in row:
+                state[unit][field] = row[field]
+        record(unit, state[unit], now)
         save(path, state)
         return state[unit]
 
 
-def set_paused(directory, jobs, unit, paused):
+def set_paused(directory, jobs, unit, paused, now=None):
     if unit not in jobs:
         raise ValueError(f"service is not managed: {unit}")
     with locked(directory) as (path, state):
@@ -134,15 +165,37 @@ def set_paused(directory, jobs, unit, paused):
             row["paused"] = True
         else:
             row.pop("paused", None)
+        record(unit, row, int(time.time()) if now is None else now)
         save(path, state)
         return row
 
 
-def sample(config, backend):
+def sample(config, backend, observe=True):
     jobs = config["jobs"]
-    names = set(jobs) | set(config["watch_units"])
+    names = set(jobs)
     names.update(unit for job in jobs.values() for unit in job["block_units"])
-    return backend.units(names), backend.resources([*jobs.values(), {"locks": config["watch_locks"], "min_free_mib": {}}])
+    resources = list(jobs.values())
+    if observe:
+        names.update(config["watch_units"])
+        resources.append({"locks": config["watch_locks"], "min_free_mib": {}})
+    return backend.units(names), backend.resources(resources)
+
+
+def reservations(job, timers, now, successful_durations=()):
+    reasons = []
+    # Learn from the slowest recent good run with a 25% margin. The
+    # configured window always bounds the estimate from below.
+    learned = min(86400, (max(successful_durations, default=0) * 5 + 3) // 4)
+    for name, minimum in job["reserve_before"].items():
+        window = max(minimum, learned)
+        next_trigger = timers.get(name, {}).get("next")
+        # systemd uses real-time microseconds and may return no next trigger.
+        # An unconfirmed protected schedule should not give lower-priority work a slot.
+        if not integer(next_trigger, 1, 10**17):
+            reasons.append(f"protected schedule unavailable: {name}")
+        elif next_trigger <= (now + window) * 1_000_000:
+            reasons.append(f"time reserved for {name} ({window}s)")
+    return reasons
 
 
 def hold(job, resources, units):
@@ -183,8 +236,19 @@ def reconcile(row, unit, job, boot_id, now):
             row.update(state="uncertain", reason="systemd start receipt missing", finished_at=now)
         return
     code = int(unit.get("ExecMainStatus", "0") or "0")
-    row.update(result=result, exit_status=code, finished_at=now)
+    finished = int(unit.get("ExecMainExitTimestampMonotonic", "0") or "0")
+    duration = (finished - stamp) // 1_000_000 if finished >= stamp else None
+    row.update(result=result, exit_status=code, finished_at=now, last_run={
+        "result": result,
+        "exit_status": code,
+        "finished_at": now,
+        "duration_seconds": duration,
+        "wait_seconds": max(0, row["started_at"] - row["requested_at"]),
+        "attempt": row["attempts"],
+    })
     if result == "success" and unit.get("ExecMainCode") == "1" and code == 0:
+        if duration is not None:
+            row["successful_durations"] = [*row.get("successful_durations", []), duration][-8:]
         row.update(state="succeeded", reason="systemd exited successfully")
     elif (
         result == "exit-code" and unit.get("ExecMainCode") == "1"
@@ -198,8 +262,16 @@ def reconcile(row, unit, job, boot_id, now):
 
 def tick(directory, config, now, backend=systemd):
     with locked(directory) as (path, state):
-        units, resources = sample(config, backend)
+        units, resources = sample(config, backend, observe=False)
         jobs = config["jobs"]
+        timers = {}
+        if any(job["reserve_before"] and state.get(unit, {}).get("state") in {"queued", "retry_wait"}
+               for unit, job in jobs.items()):
+            try:
+                timers = backend.timers()
+            except (subprocess.SubprocessError, OSError, ValueError):
+                # Apply the reservation hold only to jobs that depend on the missing sample.
+                pass
         boot_id = backend.boot()
         for unit, row in state.items():
             if row["state"] not in RUNNING:
@@ -218,7 +290,7 @@ def tick(directory, config, now, backend=systemd):
                 continue
             if row.get("retry_at", 0) > now:
                 continue
-            reasons = hold(job, resources, units)
+            reasons = hold(job, resources, units) + reservations(job, timers, now, row.get("successful_durations", []))
             if not systemd.managed(units[unit]):
                 reasons.append("requires a loaded oneshot service with Restart=no and RemainAfterExit=no")
             if active:
@@ -240,6 +312,8 @@ def tick(directory, config, now, backend=systemd):
                 row.pop(field, None)
             # Save the intent first. If the launcher dies during its call, the
             # next tick reconciles from systemd before any further dispatch.
+            for unit, pending in state.items():
+                record(unit, pending, now)
             save(path, state)
             try:
                 backend.start(selected)
@@ -247,6 +321,8 @@ def tick(directory, config, now, backend=systemd):
                 row.update(reason="systemd start was not acknowledged; waiting for receipt")
             else:
                 row.update(reason="systemd accepted the start")
+        for unit, row in state.items():
+            record(unit, row, now)
         save(path, state)
         return state
 

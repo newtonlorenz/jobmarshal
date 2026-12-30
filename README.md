@@ -58,7 +58,7 @@ and cancellation policies.
   Higher priorities go first. Waiting jobs gain one priority point per
   `age_seconds` (default 60).
 - Each job can declare `block_units`, `locks` (absolute paths to existing
-  advisory lock files), `min_available_mib`, `max_memory_full_avg60` (kernel
+  advisory lock files or directories), `min_available_mib`, `max_memory_full_avg60` (kernel
   PSI percentage) and `min_free_mib` (path-to-MiB map). Unavailable required
   readings defer admission. These are point-in-time checks. Keep systemd
   cgroup limits and any existing shared locks in the service itself.
@@ -70,6 +70,11 @@ and cancellation policies.
   subsequent retry doubles the delay. Signals, timeouts and cgroup kills
   remain visible as failures. Keep provider quotas and application
   checkpoints in the original job.
+- `reserve_before` maps protected systemd timers to a minimum buffer in
+  seconds. A lower-priority job waits near those triggers, or when their
+  schedule cannot be read. The buffer grows to fit the slowest of the last
+  eight successful runs plus a 25% margin. The configured minimum still
+  applies on a new installation or after fast runs.
 - The queue and the last request per service live under
   `/var/lib/jobharbour`, written atomically. If a reboot or missing start
   receipt makes it impossible to tell whether a dispatch ran, the request
@@ -127,3 +132,17 @@ through `jobharbour pause UNIT`, `jobharbour resume UNIT` and the existing
 Keep the printed link private. The dashboard binds to loopback and exchanges
 the link for a browser session. Keep the listener on the operator's machine
 and use SSH for remote hosts.
+
+## Agent feedback
+
+`sudo jobharbour feedback --limit 50` returns the latest admission decisions
+as JSON for a local watchdog, runbook agent or SSH consumer. Events describe
+queueing, holds, dispatch, retry, pause and completion. Deduplicate using
+the service name and its `sequence` counter from the same host. The last 32
+changes per service are retained. The feed runs no callback and makes no
+network calls.
+
+`report` and the dashboard also keep the last completed run's result, queue
+wait and measured runtime while a new request waits. An agent can use these
+alongside the workload's own completion receipt to distinguish proven work
+from a dispatch or a deferral.

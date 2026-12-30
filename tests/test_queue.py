@@ -12,6 +12,7 @@ from jobharbour import queue, systemd
 BACKUP = "backup.service"
 AUDIT = "audit.service"
 IMPORT = "import.service"
+AUDIT_TIMER = "audit.timer"
 
 
 class Host:
@@ -26,12 +27,16 @@ class Host:
         self.pressure = 1.0
         self.locked = False
         self.respond = True
+        self.schedule = {}
 
     def boot(self):
         return self.boot_id
 
     def units(self, names):
         return {name: self.data[name].copy() for name in names}
+
+    def timers(self):
+        return self.schedule
 
     def resources(self, jobs):
         return {"available_mib": self.free, "memory_full_avg60": self.pressure,
@@ -43,10 +48,12 @@ class Host:
             raise subprocess.TimeoutExpired("systemctl", 15)
         self.data[unit]["ActiveState"] = "activating"
 
-    def finish(self, unit, status=0, result="success", code="1"):
+    def finish(self, unit, status=0, result="success", code="1", duration=40):
         row = self.data[unit]
         row.update(ActiveState="inactive", Result=result, ExecMainCode=code, ExecMainStatus=str(status))
-        row["ExecMainStartTimestampMonotonic"] = str(int(row["ExecMainStartTimestampMonotonic"]) + 10)
+        start = int(row["ExecMainStartTimestampMonotonic"]) + 10
+        row["ExecMainStartTimestampMonotonic"] = str(start)
+        row["ExecMainExitTimestampMonotonic"] = str(start + duration * 1_000_000)
 
 
 class QueueTests(unittest.TestCase):
@@ -89,6 +96,45 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.tick(121)[BACKUP]["state"], "running")
         self.host.finish(BACKUP)
         self.assertEqual(self.tick(130)[BACKUP]["state"], "succeeded")
+
+    def test_reserves_runtime_for_upcoming_urgent_timer_and_learns_from_good_run(self):
+        self.config["jobs"][BACKUP]["reserve_before"] = {AUDIT_TIMER: 20}
+        self.host.schedule[AUDIT_TIMER] = {"next": 200_000_000}
+        self.request(BACKUP)
+        self.tick(100)
+        self.host.finish(BACKUP, duration=40)
+        self.tick(140)
+        self.request(BACKUP, now=155)
+        row = self.tick(155)[BACKUP]
+        self.assertEqual(row["reason"], "time reserved for audit.timer (50s)")
+        self.assertEqual(row["last_run"]["duration_seconds"], 40)
+        self.assertEqual(self.host.starts, [BACKUP])
+        self.host.schedule[AUDIT_TIMER] = {"next": 500_000_000}
+        self.tick(210)
+        self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_unknown_reservation_holds_only_jobs_that_need_it(self):
+        self.config["jobs"][BACKUP]["reserve_before"] = {AUDIT_TIMER: 20}
+        self.config["watch_units"].append("an-observation-only-alias.service")
+        self.request(BACKUP)
+        self.request(AUDIT)
+        rows = self.tick(100)
+        self.assertIn("protected schedule unavailable: audit.timer", rows[BACKUP]["reason"])
+        self.assertEqual(self.host.starts, [AUDIT])
+
+    def test_feedback_reports_changes_once_with_a_stable_bounded_cursor(self):
+        self.request(BACKUP)
+        self.host.locked = True
+        for now in range(100, 105):
+            self.tick(now)
+        events = queue.feedback(self.directory)
+        self.assertEqual(len(events), 2)
+        self.assertIn("lock: /heavy.lock", events[-1]["reason"])
+        for now in range(110, 150):
+            queue.set_paused(self.directory, self.config["jobs"], BACKUP, now % 2 == 0, now)
+        newer = queue.feedback(self.directory)
+        self.assertEqual(len(newer), 32)
+        self.assertEqual(newer[-1]["sequence"], events[-1]["sequence"] + 40)
 
     def test_aged_request_goes_first_and_jobs_do_not_overlap(self):
         self.request(BACKUP)
@@ -189,6 +235,14 @@ class QueueTests(unittest.TestCase):
 
 
 class SystemdTests(unittest.TestCase):
+    def test_lock_holder_can_read_a_directory_flock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            st = path.stat()
+            identity = f"{os.major(st.st_dev):x}:{os.minor(st.st_dev):x}:{st.st_ino}"
+            with patch.object(Path, "read_text", return_value=f"1: FLOCK ADVISORY WRITE 8 {identity} 0 EOF"):
+                self.assertEqual(systemd.lock_holder(path), {"held": True, "pid": 8, "type": "FLOCK"})
+
     def test_lock_match_uses_inode_and_device_and_ignores_waiters(self):
         with tempfile.NamedTemporaryFile() as lock:
             file = Path(lock.name)

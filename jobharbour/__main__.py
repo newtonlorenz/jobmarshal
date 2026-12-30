@@ -39,6 +39,8 @@ def main():
         command.add_argument("unit")
     for name in ("tick", "report", "check", "inventory"):
         commands.add_parser(name)
+    feedback = commands.add_parser("feedback", help="return recent queue decisions as structured JSON")
+    feedback.add_argument("--limit", type=int, choices=range(1, 201), metavar="1..200", default=50)
     ci = commands.add_parser("github", help="read recent workflow runs with the operator's GitHub CLI")
     ci.add_argument("repository")
     ci.add_argument("--workflow")
@@ -58,6 +60,8 @@ def main():
             return 0
         if args.command == "github":
             result = github(args.repository, args.workflow, args.limit)
+        elif args.command == "feedback":
+            result = {"events": queue.feedback(args.state_dir, args.limit)}
         else:
             config = queue.policy(json.loads(args.config.read_text()))
             if args.command == "check":
@@ -66,7 +70,7 @@ def main():
                 result = queue.request(args.state_dir, config["jobs"], args.unit, now,
                                        resolve=args.command == "resolve")
             elif args.command in {"pause", "resume"}:
-                result = queue.set_paused(args.state_dir, config["jobs"], args.unit, args.command == "pause")
+                result = queue.set_paused(args.state_dir, config["jobs"], args.unit, args.command == "pause", now)
             elif args.command == "inventory":
                 result = inventory.collect(args.state_dir, config, now)
             elif args.command == "tick":

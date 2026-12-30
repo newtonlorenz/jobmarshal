@@ -1,5 +1,6 @@
 """Read systemd and Linux resource counters without inspecting job output."""
 
+import json
 import os
 import shutil
 import stat
@@ -36,6 +37,12 @@ def units(names):
     return rows
 
 
+def timers():
+    return {
+        row["unit"]: row for row in json.loads(systemctl("list-timers", "--all", "--output=json"))
+    }
+
+
 def start(unit):
     systemctl("start", "--no-block", "--job-mode=fail", "--", unit)
 
@@ -59,8 +66,8 @@ def boot():
 
 def lock_holder(path):
     item = path.stat()
-    if not stat.S_ISREG(item.st_mode):
-        raise ValueError(f"lock path is not a regular file: {path}")
+    if not (stat.S_ISREG(item.st_mode) or stat.S_ISDIR(item.st_mode)):
+        raise ValueError(f"lock path is neither a file nor a directory: {path}")
     for line in Path("/proc/locks").read_text().splitlines():
         # A waiter is prefixed by '->'. Only the holder blocks admission.
         fields = line.split()

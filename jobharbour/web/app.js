@@ -180,6 +180,11 @@ function detail(job) {
   term("Result", job.systemd.Result === "success" && !job.systemd.ExecMainExitTimestamp ? null : job.systemd.Result);
   if (job.queue.paused) term("Queue", "Paused for future starts");
   else term("Queue", job.queue.reason?.split("; ").join(" · "));
+  if (job.queue.last_run) {
+    const run = job.queue.last_run;
+    term("Queue wait", `${run.wait_seconds} s before dispatch`);
+    if (run.duration_seconds !== null) term("Run time", `${run.duration_seconds} s`);
+  }
   if (job.policy) {
     const p = job.policy;
     const gates = [];
@@ -187,6 +192,7 @@ function detail(job) {
     if (p.max_memory_full_avg60 !== null) gates.push(`Memory pressure at most ${p.max_memory_full_avg60}%`);
     if (p.locks.length) gates.push(`${p.locks.length} shared lock${p.locks.length === 1 ? "" : "s"} clear`);
     if (p.block_units.length) gates.push(`${p.block_units.length} protected units idle`);
+    if (Object.keys(p.reserve_before || {}).length) gates.push("Time reserved for upcoming jobs");
     if (Object.keys(p.min_free_mib).length) gates.push("Disk headroom");
     term("Admission", gates.join(" · "));
     term("Retry", p.max_attempts > 1 ? `Up to ${p.max_attempts} attempts · exits ${p.retry_exit_codes.join(", ")}` : "Automatic retries off");
