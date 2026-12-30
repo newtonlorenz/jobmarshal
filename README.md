@@ -7,18 +7,19 @@ existing service under its configured account and resource limits.
 
 ## Quick start on macOS or Linux
 
-Install the operator CLI with npm from the pinned GitHub release. Python
-3.10+ must be on your path. This package provides the same Python CLI and
+From a checkout of this repository, package and install the operator CLI
+with npm. Python 3.10+ must be on your path. This package provides the same Python CLI and
 web assets with no npm dependencies, installation scripts or background
 services. GitHub Actions reporting also uses your local GitHub CLI login.
 
 ```sh
-npm install -g https://github.com/newtonlorenz/jobharbour/releases/download/v0.4.0/jobharbour-0.4.0.tgz
+archive=$(npm pack --silent --ignore-scripts)
+npm install -g --offline --ignore-scripts "./$archive"
 jobharbour --version
 jobharbour github OWNER/REPO --limit 10
 ```
 
-You can also run the release's `jobharbour.pyz` with Python directly.
+You can also build `jobharbour.pyz` from source and run it with Python.
 Use the Linux installation below to start managing jobs. Keep a system
 dispatcher on a trusted, root-owned installation separate from your npm prefix.
 
