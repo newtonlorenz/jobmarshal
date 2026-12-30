@@ -63,7 +63,7 @@ def collect(directory, config, now=None):
     timers = {}
     for unit, values in describe(names, TIMER_PROPERTIES).items():
         row = {key: entries[-1] for key, entries in values.items()}
-        trigger = row.get("Unit", "") or schedule.get(unit, {}).get("activates", "")
+        trigger = row.get("Unit") or schedule.get(unit, {}).get("activates") or ""
         if not trigger.endswith(".service"):
             continue
         service = trigger.removeprefix(TIMER_REQUEST)
