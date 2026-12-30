@@ -1,10 +1,12 @@
 """Read-only decisions for an operator's monitoring hook."""
 
-from . import queue, systemd
+from . import outcomes, queue, systemd, telemetry
 from .inventory import TIMER_REQUEST
 
 
 def action(row, now, max_wait):
+    if specific := outcomes.advice(row, now):
+        return specific
     state = row.get("state", "idle")
     if state == "uncertain":
         return "inspect_receipt", "Check the journal and workload output before resolving. Do not resubmit."
@@ -38,7 +40,7 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
     now = snapshot["checked_at"]
     jobs = {job["unit"]: job for job in snapshot["jobs"]}
     managed = {name: job for name, job in jobs.items() if job["managed"]}
-    issues = []
+    issues = telemetry.issues(snapshot)
     decisions = []
     dispatcher = jobs.get(f"{name}.service", {})
     if not any(t["unit"] == f"{name}.timer" and t["active"] == "active"
@@ -57,7 +59,8 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
         for timer in job["timers"]:
             if timer["active"] == "active" and timer["target"] != request_prefix + unit:
                 issues.append({"unit": timer["unit"], "problem": "bypasses_queue"})
-        if unit in expected and not any(t["active"] == "active" and t["target"] == request_prefix + unit
+        recurring = (job.get("policy") or {}).get("after_completion_seconds") and row.get("requested_at")
+        if unit in expected and not recurring and not any(t["active"] == "active" and t["target"] == request_prefix + unit
                                         for t in job["timers"]):
             issues.append({"unit": unit, "problem": "no_active_request_timer"})
         code, message = action(row, now, max_wait)
@@ -68,7 +71,11 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
             "unit": unit, "state": row.get("state", "idle"), "paused": row.get("paused", False),
             "sequence": events[-1]["sequence"] if events else None,
             "action": code, "guidance": message, "reason": row.get("reason"),
+            "totals": row.get("totals", {}), "daily": row.get("daily", {}),
+            "batch_size": row.get("batch_size"), "cooldown_until": row.get("cooldown_until"),
             "attempt": row.get("attempts", 0), "retry_at": row.get("retry_at"),
             "exit_status": row.get("exit_status"), "last_run": row.get("last_run"),
         })
-    return {"host": snapshot["host"], "checked_at": now, "issues": issues, "decisions": decisions}
+    return {"host": snapshot["host"], "checked_at": now, "issues": issues, "decisions": decisions,
+            "incidents": snapshot.get("incidents", []), "journal": snapshot.get("journal"),
+            "shadow_summary": snapshot.get("shadow_summary", {})}

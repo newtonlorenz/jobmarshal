@@ -53,8 +53,12 @@ class Operator:
     def read_host(self, name):
         try:
             if self.remote:
-                return {"name": name, **ssh(name, "inventory", legacy=self.args.legacy_host)}
-            return {"name": name, **inventory.collect(self.args.state_dir, self.policy())}
+                data = ssh(name, "inventory", legacy=self.args.legacy_host)
+            else:
+                data = inventory.collect(self.args.state_dir, self.policy())
+            from .agent import assess
+            advice = assess(data, [], 3600, legacy=getattr(self.args, "legacy_host", False))
+            return {"name": name, **data, "advice": advice}
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return {"name": name, "error": str(error)}
 

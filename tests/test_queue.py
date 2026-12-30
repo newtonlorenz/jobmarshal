@@ -234,6 +234,126 @@ class QueueTests(unittest.TestCase):
             queue.request(self.directory, self.config["jobs"], IMPORT, 100)
 
 
+    def test_independent_lanes_reserve_memory_during_the_same_tick(self):
+        for free, starts in ((1100, [AUDIT, BACKUP]), (999, [AUDIT])):
+            with self.subTest(free=free), tempfile.TemporaryDirectory() as work:
+                self.directory = Path(work)
+                self.host = Host()
+                self.host.free = free
+                self.config = queue.policy({"max_parallel": 2, "reserve_mib": 100, "jobs": {
+                    BACKUP: {"lane": "io", "memory_mib": 500}, AUDIT: {"lane": "compute", "memory_mib": 400}}})
+                self.request(BACKUP)
+                self.request(AUDIT)
+                self.tick(100)
+                self.assertEqual(self.host.starts, starts)
+
+    def test_parallelism_respects_lane_lock_and_reverse_exclusion(self):
+        for extra in ({"lane": "a"}, {"lane": "b", "locks": ["/heavy.lock"]},
+                      {"lane": "b", "block_units": [BACKUP]}):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as work:
+                self.directory = Path(work)
+                self.host = Host()
+                self.config = queue.policy({"max_parallel": 2, "jobs": {
+                    BACKUP: {"lane": "a", "locks": ["/heavy.lock"]}, AUDIT: extra}})
+                self.request(AUDIT)
+                self.request(BACKUP)
+                self.tick(100)
+                self.assertEqual(self.host.starts, [AUDIT])
+
+    def test_protected_request_survives_timer_rollover_and_priority_ageing(self):
+        for trigger in ("jobmarshal-request@", "jobharbour-request@", ""):
+            with self.subTest(trigger=trigger), tempfile.TemporaryDirectory() as work:
+                self.directory = Path(work)
+                self.host = Host()
+                self.host.schedule[AUDIT_TIMER] = {"next": 120000000000, "activates": trigger + AUDIT}
+                self.config = queue.policy({"jobs": {
+                    BACKUP: {"priority": 1, "reserve_before": {AUDIT_TIMER: 3600}},
+                    AUDIT: {"priority": 10}}})
+                self.request(BACKUP, 10)
+                self.request(AUDIT, 10000)
+                self.assertIn("protected request", self.tick(10000)[BACKUP]["reason"])
+                self.assertEqual(self.host.starts, [AUDIT])
+                self.host.finish(AUDIT)
+                self.tick(10060)
+                self.assertEqual(self.host.starts, [AUDIT, BACKUP])
+
+    def test_simultaneous_preview_reserves_lanes_and_cpu_without_dispatch(self):
+        from jobmarshal import inventory
+        config = queue.policy({"max_parallel": 3, "shadow_jobs": {
+            AUDIT: {"lane": "backup", "priority": 90, "cpu_slots": 2},
+            IMPORT: {"lane": "other", "cpu_slots": 1}, BACKUP: {"lane": "backup"}}})
+        items = [{"unit": name, "managed": False} for name in config["shadow_jobs"]]
+        data = {"jobs": {}, "units": self.host.data, "resources": {**self.host.resources([]), "cpu_count": 2}}
+        inventory.apply_predictions(config, items, data, {}, 100)
+        by_name = {item["unit"]: item["shadow"]["simultaneous"] for item in items}
+        self.assertEqual(by_name[AUDIT]["decision"], "eligible")
+        self.assertIn("CPU slot limit", by_name[IMPORT]["reasons"])
+        self.assertIn("lane occupied: backup", by_name[BACKUP]["reasons"])
+        self.assertEqual(self.host.starts, [])
+
+    def test_recurring_interval_starts_after_completion_and_survives_pause(self):
+        self.config = queue.policy({"jobs": {BACKUP: {"after_completion_seconds": 120}}})
+        self.request(BACKUP)
+        self.tick(100)
+        self.tick(1000)
+        self.host.finish(BACKUP)
+        self.tick(1100)
+        self.tick(1219)
+        queue.set_paused(self.directory, self.config["jobs"], BACKUP, True, 1220)
+        self.assertEqual(self.tick(1221)[BACKUP]["state"], "queued")
+        self.assertEqual(self.host.starts, [BACKUP])
+        queue.set_paused(self.directory, self.config["jobs"], BACKUP, False, 1222)
+        self.tick(1223)
+        self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_dependency_requires_fresh_success_and_cycles_are_invalid(self):
+        with self.assertRaises(ValueError):
+            queue.policy({"jobs": {AUDIT: {"depends_on": {BACKUP: 10}}, BACKUP: {"depends_on": {AUDIT: 10}}}})
+        self.config = queue.policy({"jobs": {AUDIT: {"depends_on": {BACKUP: 10}}, BACKUP: {}}})
+        self.request(AUDIT)
+        self.tick(100)
+        self.assertEqual(self.host.starts, [])
+        self.request(BACKUP)
+        self.tick(105)
+        self.host.finish(BACKUP)
+        self.tick(108)
+        self.assertEqual(self.host.starts, [BACKUP, AUDIT])
+        self.host.finish(AUDIT)
+        self.tick(112)
+        self.request(AUDIT, 130)
+        self.assertIn("needs recent success", self.tick(130)[AUDIT]["reason"])
+
+    def test_shadow_policy_cannot_dispatch_or_interfere_with_live_queue(self):
+        self.config = queue.policy({"jobs": {AUDIT: {}}, "shadow_jobs": {BACKUP: {"priority": 100}}})
+        with self.assertRaises(ValueError):
+            self.request(BACKUP)
+        self.host.data[BACKUP]["ActiveState"] = "activating"
+        self.request(AUDIT)
+        self.tick(120)
+        self.assertEqual(self.host.starts, [AUDIT])
+
+    def test_learned_peak_batch_and_frequent_job_counters(self):
+        self.config = queue.policy({"jobs": {BACKUP: {"memory_mib": 50,
+                                    "batch": {"min": 10, "max": 15, "target_seconds": 60}}}})
+        for n in range(12):
+            t = 100 + 50 * n
+            self.request(BACKUP, t)
+            self.tick(t)
+            self.host.data[BACKUP]["MemoryPeak"] = str(500 * 1048576)
+            self.host.finish(BACKUP)
+            row = self.tick(t + 40)[BACKUP]
+        self.assertEqual(row["batch_size"], 15)
+        self.assertEqual(row["daily"]["1970-01-01"]["first_attempt_successes"], 12)
+        self.assertEqual(len(row["events"]), 32)
+        self.host.free = 624
+        self.request(BACKUP, 900)
+        self.assertIn("predicted memory", self.tick(900)[BACKUP]["reason"])
+        self.host.free = 800
+        self.tick(920)
+        self.host.finish(BACKUP, result="timeout")
+        self.assertEqual(self.tick(980)[BACKUP]["batch_size"], 10)
+
+
 class SystemdTests(unittest.TestCase):
     def test_lock_holder_can_read_a_directory_flock(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -18,7 +18,7 @@ trap cleanup EXIT
 cat > "/run/systemd/system/$job" <<UNIT
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/touch $work/ran
+ExecStart=/usr/bin/cp /etc/hostname $work/ran
 UNIT
 cat > "/run/systemd/system/$blocker" <<'UNIT'
 [Service]
@@ -35,7 +35,7 @@ AccuracySec=100ms
 Unit=$request
 UNIT
 cat > "$work/config.json" <<CONFIG
-{"jobs":{"$job":{"block_units":["$blocker"]}}}
+{"jobs":{"$job":{"block_units":["$blocker"],"receipt":{"path":"$work/ran"}}}}
 CONFIG
 run() {
     "$binary" --config "$work/config.json" --state-dir "$work/state" "$@"
@@ -62,12 +62,15 @@ if ! test -f "$work/state/queue.json"; then
 fi
 run tick | python3 -c 'import json,sys; assert "protected unit" in next(iter(json.load(sys.stdin).values()))["reason"]'
 test ! -e "$work/ran"
+run shadow --record | python3 -c 'import json,sys; assert json.load(sys.stdin)["decisions"]["jobmarshal-smoke.service"]["decision"] == "hold"'
+test ! -e "$work/ran"
 systemctl stop "$blocker"
 run tick
 for attempt in 1 2 3 4 5; do
     run tick > "$work/result.json"
     if python3 -c 'import json,sys; sys.exit(next(iter(json.load(sys.stdin).values()))["state"] != "succeeded")' < "$work/result.json"; then
-        test -f "$work/ran"
+        test -s "$work/ran"
+        run feedback --limit 1 | python3 -c 'import json,sys; assert json.load(sys.stdin)["events"][0]["verification"] == "verified"'
         run inventory | python3 -c 'import json,sys; jobs=json.load(sys.stdin)["jobs"]; assert any(job["unit"] == "jobmarshal-smoke.service" and job["managed"] and job["timers"] for job in jobs)'
         exit 0
     fi

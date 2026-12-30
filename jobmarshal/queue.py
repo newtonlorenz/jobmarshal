@@ -8,17 +8,18 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import systemd
+from . import outcomes, planning, systemd
 
 
 UNIT = re.compile(r"[a-zA-Z0-9_.@:-]+\.(?:service|scope|timer)")
 RUNNING = {"starting", "running"}
-TERMINAL = {"succeeded", "failed"}
+TERMINAL = {"succeeded", "failed", "deferred"}
 PROTECTION = {"block_units": [], "locks": [], "min_free_mib": {},
               "min_available_mib": 0, "max_memory_full_avg60": None, "reserve_before": {}}
-JOB_DEFAULTS = {**PROTECTION, "priority": 50, "retry_exit_codes": [],
+JOB_DEFAULTS = {**PROTECTION, **planning.DEFAULTS, **outcomes.DEFAULTS, "priority": 50, "retry_exit_codes": [],
                 "max_attempts": 1, "retry_delay_seconds": 300}
 
 
@@ -40,7 +41,12 @@ def absolute_path(value):
 
 def policy(settings):
     if (
-        settings.keys() - {"jobs", "watch_units", "watch_locks", "age_seconds"}
+        settings.keys() - {"jobs", "watch_units", "watch_locks", "age_seconds",
+                           "max_parallel", "reserve_mib", "shadow_jobs", "shadow_prefix"}
+        or not integer(settings.get("max_parallel", 1), 1, 64)
+        or not integer(settings.get("reserve_mib", 0), 0, 10**9)
+        or not isinstance(settings.get("shadow_jobs", {}), dict)
+        or not isinstance(settings.get("shadow_prefix", ""), str)
         or not unit_list(settings.get("watch_units", []))
         or not isinstance(settings.get("watch_locks", []), list)
         or not all(absolute_path(p) for p in settings.get("watch_locks", []))
@@ -49,7 +55,10 @@ def policy(settings):
     ):
         raise ValueError("invalid policy settings")
     jobs = {}
-    for unit, values in settings.get("jobs", {}).items():
+    shadows = {}
+    if settings.get("shadow_jobs", {}).keys() & settings.get("jobs", {}).keys():
+        raise ValueError("a service cannot be both managed and in shadow mode")
+    for unit, values in {**settings.get("jobs", {}), **settings.get("shadow_jobs", {})}.items():
         if not unit_list([unit]) or not unit.endswith(".service") or not isinstance(values, dict):
             raise ValueError(f"invalid managed service: {unit}")
         job = {**JOB_DEFAULTS, **values}
@@ -73,9 +82,17 @@ def policy(settings):
             or not all(integer(n, 1, 255) for n in job["retry_exit_codes"])
         ):
             raise ValueError(f"invalid job policy: {unit}")
-        jobs[unit] = job
+        outcomes.validate(job)
+        planning.validate(job)
+        if unit in settings.get("jobs", {}):
+            jobs[unit] = job
+        else:
+            shadows[unit] = job
+    planning.validate_graph(jobs)
+    planning.validate_graph({**jobs, **shadows})
     return {
-        "jobs": jobs,
+        "jobs": jobs, "shadow_jobs": shadows, "shadow_prefix": settings.get("shadow_prefix", ""),
+        "max_parallel": settings.get("max_parallel", 1), "reserve_mib": settings.get("reserve_mib", 0),
         "watch_units": settings.get("watch_units", []),
         "watch_locks": settings.get("watch_locks", []),
         "age_seconds": settings.get("age_seconds", 60),
@@ -125,6 +142,9 @@ def record(unit, row, now):
         "exit_status": row.get("exit_status"),
         "result": row.get("result"),
     }
+    if row["state"] in TERMINAL | {"uncertain"} and row.get("last_run", {}).get("finished_at") == row.get("finished_at"):
+        event["verification"] = row["last_run"].get("verification")
+        event["classification"] = row["last_run"].get("classification")
     if events and all(events[-1].get(key) == value for key, value in event.items()):
         return
     sequence = events[-1]["sequence"] + 1 if events else 1
@@ -138,6 +158,25 @@ def feedback(directory, limit=50):
         return sorted(events, key=lambda event: (event["at"], event["unit"], event["sequence"]))[-limit:]
 
 
+def count(row, key, amount=1):
+    """Bound storage by UTC request date, independent of transition-feed truncation."""
+    day = datetime.fromtimestamp(row["requested_at"], timezone.utc).date().isoformat()
+    days = row.setdefault("daily", {})
+    bucket = days.setdefault(day, {})
+    bucket[key] = bucket.get(key, 0) + amount
+    if len(days) > 31:
+        del days[min(days)]
+
+
+def new_request(row, now):
+    kept = ("paused", "last_run", "events", "successful_durations", "consecutive_failures",
+            "cooldown_until", "recent_peaks", "batch_size", "totals", "daily")
+    request = {"state": "queued", "requested_at": now, "attempts": 0,
+               **{key: row[key] for key in kept if key in row}}
+    count(request, "requests")
+    return request
+
+
 def request(directory, jobs, unit, now, resolve=False):
     if unit not in jobs:
         raise ValueError(f"service is not managed: {unit}")
@@ -146,11 +185,10 @@ def request(directory, jobs, unit, now, resolve=False):
         if resolve and (not row or row["state"] != "uncertain"):
             raise ValueError(f"service has no uncertain dispatch: {unit}")
         if row and row["state"] not in TERMINAL | {"idle"} and not resolve:
+            count(row, "coalesced")
+            save(path, state)
             return row
-        state[unit] = {"state": "queued", "requested_at": now, "attempts": 0}
-        for field in ("paused", "last_run", "events", "successful_durations"):
-            if row and field in row:
-                state[unit][field] = row[field]
+        state[unit] = new_request(row or {}, now)
         record(unit, state[unit], now)
         save(path, state)
         return state[unit]
@@ -177,6 +215,9 @@ def sample(config, backend, observe=True):
     resources = list(jobs.values())
     if observe:
         names.update(config["watch_units"])
+        names.update(config["shadow_jobs"])
+        names.update(unit for job in config["shadow_jobs"].values() for unit in job["block_units"])
+        resources.extend(config["shadow_jobs"].values())
         resources.append({"locks": config["watch_locks"], "min_free_mib": {}})
     return backend.units(names), backend.resources(resources)
 
@@ -223,8 +264,10 @@ def hold(job, resources, units):
 
 def reconcile(row, unit, job, boot_id, now):
     if row["boot"] != boot_id:
+        count(row, "uncertain")
         row.update(state="uncertain", reason="host rebooted after dispatch", finished_at=now)
         return
+    planning.record_usage(row, unit)
     if systemd.busy(unit):
         row.update(state="running", reason="systemd job active")
         return
@@ -233,6 +276,7 @@ def reconcile(row, unit, job, boot_id, now):
     if stamp <= row["baseline"]:
         # A failed dependency or refused start may leave no execution timestamp.
         if now >= row["started_at"] + 60:
+            count(row, "uncertain")
             row.update(state="uncertain", reason="systemd start receipt missing", finished_at=now)
         return
     code = int(unit.get("ExecMainStatus", "0") or "0")
@@ -246,24 +290,71 @@ def reconcile(row, unit, job, boot_id, now):
         "wait_seconds": max(0, row["started_at"] - row["requested_at"]),
         "attempt": row["attempts"],
     })
-    if result == "success" and unit.get("ExecMainCode") == "1" and code == 0:
-        if duration is not None:
-            row["successful_durations"] = [*row.get("successful_durations", []), duration][-8:]
-        row.update(state="succeeded", reason="systemd exited successfully")
-    elif (
-        result == "exit-code" and unit.get("ExecMainCode") == "1"
-        and code in job["retry_exit_codes"] and row["attempts"] < job["max_attempts"]
-    ):
-        delay = job["retry_delay_seconds"] * 2 ** (row["attempts"] - 1)
-        row.update(state="retry_wait", reason=f"retryable exit {code}", retry_at=now + delay)
-    else:
-        row.update(state="failed", reason=f"systemd result: {result or 'unknown'}")
+    outcomes.complete(row, job, unit, now)
+    planning.learn(row, job)
+    totals = row.setdefault("totals", {})
+    keys = [row["state"]]
+    if row["state"] == "succeeded" and row["attempts"] == 1:
+        keys.append("first_attempt_successes")
+    verification = row["last_run"].get("verification")
+    if verification in {"verified", "exit_only", "unverified"}:
+        keys.append(verification)
+    for key in keys:
+        totals[key] = totals.get(key, 0) + 1
+        count(row, key)
+
+
+def decision(name, job, config, state, units, resources, active, timers, now):
+    row = state.get(name, {})
+    reasons = hold(job, resources, units)
+    reasons.extend(reservations(job, timers, now, row.get("successful_durations", [])))
+    for timer in job["reserve_before"]:
+        trigger = timers.get(timer, {}).get("activates") or timer.removesuffix(".timer") + ".service"
+        protected = trigger.removeprefix("jobmarshal-request@").removeprefix("jobharbour-request@")
+        if protected != name and protected in config["jobs"] and (
+            protected in active or state.get(protected, {}).get("state") in {"queued", "retry_wait"}
+        ):
+            reasons.append(f"protected request: {protected}")
+    reasons.extend(planning.constraints(name, job, config, state, units, resources, active, now))
+    return {"decision": "busy" if name in active or systemd.busy(units[name]) else "hold" if reasons else "eligible",
+            "reasons": reasons, "predicted_mib": planning.estimate(job, row),
+            "recent_max_seconds": max(row.get("successful_durations", []), default=None)}
+
+
+def occupied(jobs, units, state):
+    return {name for name in jobs if systemd.busy(units[name]) or state.get(name, {}).get("state") in RUNNING}
+
+
+def admission_order(config, state, units, resources, timers, now, *, simultaneous=False):
+    """Plan a single dispatch pass, reserving each proposed start before the next."""
+    jobs = config["jobs"]
+    active = occupied(jobs, units, state)
+    eligible = []
+    for name, job in jobs.items():
+        row = state.get(name, {})
+        queued = row.get("state") in {"queued", "retry_wait"}
+        if not queued and not simultaneous:
+            continue
+        waited = max(0, now - row["requested_at"]) if queued else 0
+        priority = job["priority"] + waited // config["age_seconds"]
+        eligible.append((-priority, now - waited, name))
+    for _, _, name in sorted(eligible):
+        proposed = decision(name, jobs[name], config, state, units, resources, active, timers, now)
+        if proposed["decision"] == "eligible":
+            active.add(name)
+        yield name, proposed
 
 
 def tick(directory, config, now, backend=systemd):
     with locked(directory) as (path, state):
         units, resources = sample(config, backend, observe=False)
         jobs = config["jobs"]
+        for name, job in jobs.items():
+            row = state.get(name, {})
+            interval = job["after_completion_seconds"]
+            if interval and row.get("state") in TERMINAL and now >= row["finished_at"] + interval:
+                state[name] = new_request(row, now)
+                record(name, state[name], now)
         timers = {}
         if any(job["reserve_before"] and state.get(unit, {}).get("state") in {"queued", "retry_wait"}
                for unit, job in jobs.items()):
@@ -279,37 +370,28 @@ def tick(directory, config, now, backend=systemd):
             if unit not in jobs:
                 raise ValueError(f"in-flight unit removed from policy: {unit}")
             reconcile(row, units[unit], jobs[unit], boot_id, now)
-        active = any(systemd.busy(units[unit]) for unit in jobs)
-        active |= any(row["state"] in RUNNING for row in state.values())
-        eligible = []
-        for unit, job in jobs.items():
-            row = state.get(unit)
-            if not row or row["state"] not in {"queued", "retry_wait"}:
+        dispatched = []
+        for selected, proposed in admission_order(config, state, units, resources, timers, now):
+            job = jobs[selected]
+            if proposed["decision"] != "eligible":
+                reason = "; ".join(proposed["reasons"]) or "service active"
+                if dispatched and reason == "another managed job is active":
+                    reason = f"queued behind {dispatched[0]}"
+                # Preserve the actual failure while a retry is sleeping.
+                if state[selected].get("retry_at", 0) <= now:
+                    state[selected]["reason"] = reason
                 continue
-            if row.get("paused"):
-                continue
-            if row.get("retry_at", 0) > now:
-                continue
-            reasons = hold(job, resources, units) + reservations(job, timers, now, row.get("successful_durations", []))
-            if not systemd.managed(units[unit]):
-                reasons.append("requires a loaded oneshot service with Restart=no and RemainAfterExit=no")
-            if active:
-                reasons.append("another managed job is active")
-            row["reason"] = "; ".join(reasons) or "eligible"
-            if not reasons:
-                priority = job["priority"] + (now - row["requested_at"]) // config["age_seconds"]
-                eligible.append((-priority, row["requested_at"], unit))
-        if eligible:
-            selected = min(eligible)[2]
-            for _, _, unit in eligible:
-                if unit != selected:
-                    state[unit]["reason"] = f"queued behind {selected}"
+            dispatched.append(selected)
             row = state[selected]
             row.update(state="starting", reason="dispatching to systemd", started_at=now, boot=boot_id,
                        baseline=int(units[selected].get("ExecMainStartTimestampMonotonic", "0") or "0"),
                        attempts=row["attempts"] + 1)
             for field in ("retry_at", "finished_at", "result", "exit_status"):
                 row.pop(field, None)
+            count(row, "attempts")
+            if row["attempts"] == 1:
+                count(row, "first_wait_seconds", max(0, now - row["requested_at"]))
+            outcomes.prepare(row, job, now)
             # Save the intent first. If the launcher dies during its call, the
             # next tick reconciles from systemd before any further dispatch.
             for unit, pending in state.items():

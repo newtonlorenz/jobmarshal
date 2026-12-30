@@ -12,7 +12,7 @@ PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Job", "Result",
     "Type", "Restart", "RemainAfterExit", "ExecMainStartTimestampMonotonic",
     "ExecMainExitTimestampMonotonic", "ExecMainCode", "ExecMainStatus",
-    "MemoryCurrent", "MemoryHigh", "MemoryMax", "MemoryPeak", "NRestarts",
+    "MemoryCurrent", "MemoryHigh", "MemoryMax", "MemoryPeak", "NRestarts", "CPUUsageNSec", "SuccessExitStatus",
 )
 
 
@@ -84,6 +84,12 @@ def lock_holder(path):
 def resources(jobs):
     """Missing signals stay visible and hold jobs that depend on them."""
     result = {"available_mib": None, "memory_full_avg60": None, "disks_mib": {}, "locks": {}}
+    result["cpu_count"] = os.cpu_count()
+    result["load1"] = None
+    try:
+        result["load1"] = os.getloadavg()[0]
+    except OSError:
+        pass
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):

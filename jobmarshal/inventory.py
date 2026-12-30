@@ -4,7 +4,7 @@ import re
 import socket
 import time
 
-from . import queue, systemd
+from . import queue, systemd, telemetry
 
 
 TIMER_PROPERTIES = ("Id", "Description", "Unit", "ActiveState", "UnitFileState",
@@ -50,7 +50,7 @@ def description(row):
     return (row.get("Description") or "")[:240] or None
 
 
-def collect(directory, config, now=None):
+def collect(directory, config, now=None, *, include_journal=True):
     now = int(time.time()) if now is None else now
     snapshot = queue.report(directory, config, now)
     schedule = systemd.timers()
@@ -63,7 +63,7 @@ def collect(directory, config, now=None):
         trigger = row.get("Unit") or schedule.get(unit, {}).get("activates") or ""
         if not trigger.endswith(".service"):
             continue
-        service = trigger.removeprefix(TIMER_REQUEST)
+        service = trigger.removeprefix(TIMER_REQUEST).removeprefix("jobharbour-request@")
         if not queue.UNIT.fullmatch(service):
             continue
         timer = schedule.get(unit, {})
@@ -85,7 +85,7 @@ def collect(directory, config, now=None):
         managed = unit in config["jobs"]
         service_timers = timers.get(unit, [])
         # Ignore the internal submission instances. Their real workload already owns the row.
-        if unit.startswith(TIMER_REQUEST) and not managed:
+        if unit.startswith((TIMER_REQUEST, "jobharbour-request@")) and not managed:
             continue
         failures = row.get("ActiveState") == "failed"
         running = row.get("ActiveState") in {"active", "activating", "reloading"} or state.get("state") in queue.RUNNING
@@ -95,4 +95,60 @@ def collect(directory, config, now=None):
             "state": "running" if running else "failed" if failures else "scheduled" if service_timers else "idle",
             "systemd": {key: value for key, value in row.items() if key != "Description"},
         })
-    return {"host": socket.gethostname(), "checked_at": now, "resources": snapshot["resources"], "jobs": jobs}
+    apply_predictions(config, jobs, snapshot, schedule, now)
+    data = {"host": socket.gethostname(), "checked_at": now, "resources": snapshot["resources"],
+            "jobs": jobs, "max_parallel": config["max_parallel"]}
+    if include_journal:
+        data.update(telemetry.collect(jobs, now))
+        with queue.locked(directory, "shadow") as (_, summary):
+            data["shadow_summary"] = summary
+    return data
+
+
+def apply_predictions(config, jobs, snapshot, schedule, now):
+    state = snapshot["jobs"]
+    units = snapshot["units"].copy()
+    active = queue.occupied(config["jobs"], units, state)
+    candidates = {**config["jobs"], **config["shadow_jobs"]}
+    for item in jobs:
+        name = item["unit"]
+        if (config["shadow_prefix"] and name.startswith(config["shadow_prefix"])
+                and any(t["active"] == "active" for t in item["timers"])):
+            candidates.setdefault(name, queue.JOB_DEFAULTS)
+            units.setdefault(name, item["systemd"])
+    live = {k: v for k, v in candidates.items() if units.get(k, {}).get("LoadState") == "loaded"}
+    simultaneous = dict(queue.admission_order({**config, "jobs": live}, state, units,
+                                               snapshot["resources"], schedule, now, simultaneous=True))
+    simulated = queue.occupied(live, units, state)
+    for item in jobs:
+        name = item["unit"]
+        if name not in candidates:
+            continue
+        if name not in live:
+            item["shadow"] = {"decision": "hold", "reasons": ["unit unavailable"]}
+            continue
+        job = live[name]
+        item["policy"] = job
+        # A proposed policy must never become part of the production gate.
+        managed = item["managed"]
+        context = config if managed else {**config, "jobs": live}
+        item["shadow"] = queue.decision(name, job, context, state, units, snapshot["resources"],
+                                        active if managed else simulated, schedule, now)
+        item["shadow"]["simultaneous"] = simultaneous[name]
+
+
+def preview(directory, config, now, record=False):
+    data = collect(directory, config, now, include_journal=False)
+    decisions = {j["unit"]: j["shadow"] for j in data["jobs"] if "shadow" in j}
+    if record:
+        with queue.locked(directory, "shadow") as (path, summary):
+            for name, result in decisions.items():
+                entry = summary.setdefault(name, {"since": now})
+                minute = now // 60
+                if entry.get("minute", -1) >= minute:
+                    continue
+                key = result["decision"]
+                entry[key] = entry.get(key, 0) + 1
+                entry.update(minute=minute, at=now, last=result)
+            queue.save(path, {key: value for key, value in summary.items() if value["at"] > now - 14 * 86400})
+    return {"host": data["host"], "checked_at": now, "decisions": decisions}

@@ -1,0 +1,159 @@
+"""Read bounded service-manager metadata without reading workload messages."""
+
+from io import BytesIO
+import json
+import subprocess
+
+
+# The manager can emit both UNIT_FAILED and a failed start job for one
+# attempt. Count only UNIT_FAILED, including failures after a daemon starts.
+UNIT_FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
+UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"
+LIMITS = {UNIT_FAILED: 4096, UNIT_STARTED: 20480}
+DAY = 86400
+GRACE = 300
+RESULTS = {
+    "timeout": "Check progress, dependency waits and resource pressure before changing the timeout.",
+    "exit-code": "Inspect the exit status and workload receipt before deciding whether a retry is safe.",
+    "signal": "Check service stops and deployment activity before attributing the signal.",
+    "core-dump": "Check crash diagnostics and the deployed version.",
+    "oom-kill": "Compare the memory peak with host pressure and the unit's limit.",
+    "watchdog": "Check missed health signals and whether the workload is still progressing.",
+    "start-limit-hit": "Check the earliest failed attempt before resetting any service limits.",
+    "resources": "Check available resources and service manager diagnostics.",
+    "protocol": "Check the unit type and startup notification protocol.",
+    "other": "Inspect the manager result and workload receipt.",
+}
+
+
+def read_records(message_id, start, end, limit):
+    # Separate budgets keep high-frequency successful jobs from displacing failures.
+    command = (
+        "journalctl", "--system", "--no-pager", "--quiet", "--reverse", "--output=json",
+        "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,JOB_TYPE,JOB_RESULT", f"--lines={limit + 1}",
+        f"--since=@{start}", f"--until=@{end}", "_PID=1", f"MESSAGE_ID={message_id}",
+    )
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=5).stdout
+
+
+def collect(jobs, now, read=read_records):
+    """Report observed manager events, never infer workload success from them."""
+    names = {job["unit"] for job in jobs}
+    names.update(timer["target"] for job in jobs for timer in job.get("timers", []) if timer.get("target"))
+    activity = {}
+    groups = {}
+    start = now - DAY
+    journal = {"window_start": start, "window_end": now, "oldest_at": None, "rows": 0,
+               "truncated": [], "unavailable": [], "invalid": 0}
+    for message_id, limit in LIMITS.items():
+        kind = "failures" if message_id == UNIT_FAILED else "activations"
+        try:
+            records = read(message_id, start, now, limit)
+        except (OSError, subprocess.SubprocessError):
+            journal["unavailable"].append(kind)
+            continue
+        for index, line in enumerate(BytesIO(records)):
+            if index >= limit:
+                journal["truncated"].append(kind)
+                break
+            try:
+                entry = json.loads(line)
+                unit = entry["UNIT"]
+                at = int(entry["__REALTIME_TIMESTAMP"]) // 1_000_000
+                if not isinstance(unit, str) or entry["MESSAGE_ID"] != message_id or not start <= at <= now:
+                    raise ValueError
+            except (TypeError, KeyError, ValueError):
+                journal["invalid"] += 1
+                continue
+            journal["rows"] += 1
+            oldest = journal["oldest_at"]
+            journal["oldest_at"] = at if oldest is None else min(oldest, at)
+            if unit not in names:
+                continue
+            if message_id == UNIT_STARTED and (entry.get("JOB_TYPE") != "start" or entry.get("JOB_RESULT") != "done"):
+                continue
+            stats = activity.setdefault(unit, {"activations": 0, "failures": 0,
+                                               "last_failure_at": None, "last_activation_at": None})
+            stats[kind] += 1
+            field = "last_failure_at" if message_id == UNIT_FAILED else "last_activation_at"
+            stats[field] = max(stats[field] or 0, at)
+            if message_id == UNIT_FAILED:
+                result = entry.get("UNIT_RESULT")
+                if not isinstance(result, str) or result not in RESULTS:
+                    result = "other"
+                group = groups.setdefault((unit, result), {"unit": unit, "result": result,
+                                                          "count": 0, "last_at": at})
+                group["count"] += 1
+                group["last_at"] = max(at, group["last_at"])
+    journal["coverage"] = "sampled"
+    if journal["invalid"] or journal["truncated"] or journal["unavailable"]:
+        journal["coverage"] = "partial"
+    if not journal["rows"]:
+        journal["coverage"] = "unknown"
+    for group in groups.values():
+        group["later_activation"] = (activity[group["unit"]]["last_activation_at"] or 0) > group["last_at"]
+        group["guidance"] = RESULTS[group["result"]]
+    incidents = sorted(groups.values(), key=lambda row: (-row["count"], -row["last_at"], row["unit"], row["result"]))
+    return {"incidents": incidents, "activity": activity, "journal": journal}
+
+
+def timer_issues(job, activity, now):
+    """Check queue delivery only where there is evidence of a current managed schedule."""
+    row = job.get("queue", {})
+    if not job.get("managed") or job.get("state") == "running" or row.get("paused"):
+        return
+    if row.get("state", "idle") not in {"idle", "succeeded", "failed", "deferred"}:
+        # A trigger can coalesce into an existing request, including a retry or uncertain dispatch.
+        return
+    finished = row.get("finished_at") or 0
+    interval = (job.get("policy") or {}).get("after_completion_seconds")
+    if interval and finished and now - GRACE > finished + interval:
+        yield {"unit": job["unit"], "problem": "overdue_recurrence", "at": finished + interval,
+               "guidance": "Check dispatcher ticks and recurrence policy before issuing another request."}
+    for timer in job.get("timers", []):
+        target = timer.get("target")
+        if timer.get("active") != "active" or target not in (
+            "jobmarshal-request@" + job["unit"], "jobharbour-request@" + job["unit"]
+        ):
+            continue
+        # systemctl list-timers reports wall time in microseconds, while the queue stores seconds.
+        due = timer.get("next")
+        if type(due) is int and 0 < due < (now - GRACE) * 1_000_000:
+            yield {"unit": timer["unit"], "problem": "overdue_trigger", "at": due // 1_000_000,
+                   "guidance": "Check the timer deadline, accuracy and clock before intervening."}
+        last = timer.get("last")
+        if type(last) is not int or last <= 0:
+            continue
+        triggered = last // 1_000_000
+        # A timer can keep an earlier direct trigger across a change of ownership.
+        # Require a matching submission event, or a previous completed managed run.
+        if triggered > now - GRACE or triggered <= max(finished, row.get("requested_at") or 0):
+            continue
+        stats = activity.get(target, {})
+        activation = stats.get("last_activation_at") or 0
+        failure = stats.get("last_failure_at") or 0
+        if not finished and not triggered <= max(activation, failure) <= triggered + GRACE:
+            continue
+        yield {"unit": job["unit"], "timer": timer["unit"], "problem": "missing_submission", "at": triggered,
+               "guidance": "Check the request service, queue and workload receipt. Do not start a duplicate."}
+
+
+def issues(snapshot):
+    """Escalate actionable evidence, leaving recovered incidents in the report."""
+    activity = snapshot.get("activity", {})
+    problems = []
+    for job in snapshot["jobs"]:
+        problems.extend(timer_issues(job, activity, snapshot["checked_at"]))
+        if job.get("state") != "failed" or job.get("managed"):
+            continue
+        if not (job.get("shadow") or any(t.get("active") == "active" for t in job.get("timers", []))):
+            continue
+        unit = job["unit"]
+        stats = activity.get(unit, {})
+        if stats.get("failures", 0) >= 2:
+            result = job.get("systemd", {}).get("Result", "")
+            problems.append({"unit": unit, "problem": "repeated_service_failure",
+                             "count": stats["failures"], "at": stats["last_failure_at"],
+                             "guidance": RESULTS.get(result, RESULTS["other"])})
+    return problems

@@ -8,16 +8,16 @@ existing service under its configured account and resource limits.
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.4.0).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.5.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.4.0
-curl -fLO "$base/jobmarshal-0.4.0.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.5.0
+curl -fLO "$base/jobmarshal-0.5.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.4.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.4.0.tgz
+grep '  jobmarshal-0.5.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.5.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -87,7 +87,7 @@ and cancellation policies.
 
 ## How admission works
 
-- At most one managed job runs at a time on each host. Requests for the
+- By default one managed job runs per host. Independent lanes can opt into parallel starts. Requests for the
   same service coalesce while it is queued, running or waiting for retry.
   Higher priorities go first. Waiting jobs gain one priority point per
   `age_seconds` (default 60).
@@ -125,6 +125,18 @@ does not publish logs.
 To take a managed job back to its original schedule, let its dispatched
 work drain, remove its timer drop-in, reload systemd and restart its original
 timer. Remove that job from the policy after checking the queue.
+
+## Adaptive scheduling
+
+Start with [shadow mode and admission rules](docs/planning.md) to compare a
+proposed policy with current jobs. In the dashboard the timeline shows scheduled
+work, Infrastructure shows live capacity, Intelligence explains decisions and
+Agents lists investigations. JobMarshal can verify a fresh output before
+declaring success and track repeated failures even after a later recovery.
+
+- [Output checks, failure classes and cooldowns](docs/outcomes.md)
+- [Host placement and capacity-aware CI workers](docs/coordination.md)
+- [Service incidents and schedule monitoring](docs/telemetry.md)
 
 ## Development
 

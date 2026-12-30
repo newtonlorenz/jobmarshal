@@ -36,6 +36,7 @@ def ingest(series, row, now):
             run.setdefault("first_start", event["at"])
         if state in CLOSED:
             run["finished_at"] = event["at"]
+            run["verification"] = event.get("verification")
     if runs and runs[-1]["partial"] and row.get("requested_at") is not None:
         # A pilot upgraded while in flight can have a start but no queue event.
         run = runs[-1]
@@ -54,6 +55,8 @@ def cohort(runs, end):
     return {
         "requests": len(selected),
         "succeeded": successes,
+        "verified": sum(run.get("verification") == "verified" for run in selected),
+        "deferred": sum(run["state"] == "deferred" for run in selected),
         "success_fraction": successes / len(selected) if selected else None,
         "first_attempt_successes": sum(run["state"] == "succeeded" and run["attempts"] == 1 for run in selected),
         "failed": sum(run["state"] == "failed" for run in selected),

@@ -8,13 +8,13 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import __version__, inventory, queue
+from . import __version__, coordination, inventory, planning, queue
 
 
 def github(repository, workflow, limit):
     command = [
         "gh", "run", "list", "--repo", repository, "--limit", str(limit),
-        "--json", "databaseId,event,headBranch,headSha,status,conclusion,createdAt,startedAt,url,workflowName",
+        "--json", "attempt,workflowDatabaseId,number,databaseId,event,headBranch,headSha,status,conclusion,createdAt,startedAt,url,workflowName",
     ]
     if workflow:
         command.extend(("--workflow", workflow))
@@ -25,7 +25,7 @@ def github(repository, workflow, limit):
         "counts": dict(sorted(Counter(
             row["conclusion"] if row["status"] == "completed" else row["status"] for row in runs
         ).items())),
-        "runs": runs,
+        "runs": runs, "advice": coordination.advise_ci(runs),
     }
 
 
@@ -35,6 +35,12 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("/etc/jobmarshal/config.json"))
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobmarshal"))
     commands = parser.add_subparsers(dest="command", required=True)
+    coordination.register(commands)
+    batch = commands.add_parser("batch-size", help="read the current bounded batch recommendation")
+    batch.add_argument("unit")
+    shadow = commands.add_parser("shadow", help="preview admission without queueing or starting anything")
+    shadow.add_argument("--record", action="store_true", help="save aggregate observations")
+    shadow.add_argument("--quiet", action="store_true")
     for name in ("request", "resolve", "pause", "resume"):
         command = commands.add_parser(name)
         command.add_argument("unit")
@@ -66,6 +72,8 @@ def main():
         parser.error("--legacy-host requires --host")
     now = int(time.time())
     try:
+        if hasattr(args, "coordination_handler"):
+            return args.coordination_handler(args)
         if args.command == "agent-check":
             from .agent import assess
             from .dashboard import HOST_ALIAS, ssh
@@ -93,7 +101,15 @@ def main():
             result = {"events": queue.feedback(args.state_dir, args.limit)}
         else:
             config = queue.policy(json.loads(args.config.read_text()))
-            if args.command == "check":
+            if args.command == "batch-size":
+                with queue.locked(args.state_dir) as (_, rows):
+                    print(planning.batch_size(rows.get(args.unit, {}), config["jobs"][args.unit]))
+                return 0
+            if args.command == "shadow":
+                result = inventory.preview(args.state_dir, config, now, args.record)
+                if args.quiet:
+                    return 0
+            elif args.command == "check":
                 result = {"valid": True, "managed": sorted(config["jobs"])}
             elif args.command in {"request", "resolve"}:
                 result = queue.request(args.state_dir, config["jobs"], args.unit, now,
