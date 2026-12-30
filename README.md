@@ -18,6 +18,8 @@ sudo install -m 644 examples/config.json /etc/jobharbour/config.json
 # Edit the copy to name your existing services and set their admission rules.
 sudo jobharbour check
 sudo install -m 644 examples/jobharbour{.service,.timer,-request@.service} /etc/systemd/system/
+sudo systemctl edit jobharbour.timer
+# Add [Unit] and Before=example-backup.service on the following line.
 sudo systemctl daemon-reload
 sudo systemctl enable --now jobharbour.timer
 ```
@@ -27,7 +29,11 @@ A managed service must use `Type=oneshot`, `Restart=no` and
 attribute the systemd result to the queued request. For a service called
 `example-backup.service`, update its existing timer's target to
 `Unit=jobharbour-request@example-backup.service` in a `[Timer]` drop-in.
-Keep the original schedule and persistence settings. Reload systemd and
+Add each managed service to the dispatcher's `Before=` line. The active
+dispatcher timer references those services so systemd retains their exit
+status after short runs [according to its unit lifecycle rules](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Unit%20Garbage%20Collection).
+This ordering dependency leaves the jobs' launch schedule with the
+dispatcher. Keep the original schedule and persistence settings. Reload systemd and
 restart the timer to apply its new target. Repeat for each opted-in job.
 
 ```sh
