@@ -145,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(403, {"error": "open the private dashboard link printed by JobMarshal"})
         elif self.path in ASSETS:
             name, mime = ASSETS[self.path]
-            self.send(200, files("jobmarshal").joinpath("web", name).read_bytes(), mime)
+            self.send(200, files("jobmarshal").joinpath("web").joinpath(name).read_bytes(), mime)
         elif self.path == "/api/overview":
             self.send(200, self.server.operator.overview())
         else:

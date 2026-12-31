@@ -15,16 +15,16 @@ existing service under its configured account and resource limits.
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.8.0).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.9.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.8.0
-curl -fLO "$base/jobmarshal-0.8.0.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.9.0
+curl -fLO "$base/jobmarshal-0.9.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.8.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.8.0.tgz
+grep '  jobmarshal-0.9.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.9.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -50,6 +50,9 @@ jobmarshal dashboard --host build-worker --legacy-host
 
 Use a tagged release of the source on a Linux host with Python 3.10+ and
 systemd. The single-file executable needs no Python dependencies.
+The same source produces identical executable bytes regardless of checkout
+timestamps or timezone. Compare its SHA-256 with the release checksum.
+The npm smoke test also rebuilds it from the installed npm package.
 
 ```sh
 ./build.sh /tmp/jobmarshal.pyz
@@ -162,6 +165,7 @@ committed work, cost and pressure. An empty successful run proves no throughput.
 
 ```sh
 jobmarshal trail import.service --state failed --limit 20
+jobmarshal calendar --timer import.timer --since 1704067200 --before 1704153600 > calendar.json
 jobmarshal slots import.service --expected calendar.json --submissions triggers.json
 jobmarshal scorecard before.json after.json
 jobmarshal agent-check --watch reader.service --history ~/.local/state/jobmarshal
