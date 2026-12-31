@@ -35,9 +35,10 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("/etc/jobmarshal/config.json"))
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobmarshal"))
     commands = parser.add_subparsers(dest="command", required=True)
-    from . import slots, scorecard, trail
+    from . import calendar_slots, slots, scorecard, trail
     coordination.register(commands)
     trail.register(commands)
+    calendar_slots.register(commands)
     slots.register(commands)
     scorecard.register(commands)
     batch = commands.add_parser("batch-size", help="read the current bounded batch recommendation")

@@ -1,5 +1,22 @@
 # Account for scheduled work
 
+On Linux, use the system manager's installed calendar rules for a window
+where those rules were unchanged. Both bounds are Unix seconds. Include
+the start and exclude the end.
+
+```sh
+jobmarshal calendar --timer export.timer --since 1704067200 --before 1704153600 > expected.json
+```
+
+For a historical rule use `--on-calendar '04:00 Europe/Berlin'` instead of
+`--timer`. Repeat it to merge rules. JobMarshal uses the host's
+`systemd-analyze calendar` and timezone database, unions coincident slots
+and refuses relative or mixed timers, fractional seconds and oversized
+expansions. Nominal slots exclude random delays, accuracy slack and outage
+catch-up. Check the original trigger records before classifying a miss.
+A changed schedule requires separate windows. An empty array means no
+opportunity was due, so skip the comparison.
+
 Run this read-only check on the queue host. Supply an increasing JSON array
 of expected Unix timestamps in whole UTC seconds, one per scheduled
 opportunity. Expand the actual schedule first, including its timezone,

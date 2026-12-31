@@ -6,12 +6,14 @@ work=$(mktemp -d /run/jobmarshal-smoke.XXXXXX)
 job=jobmarshal-smoke.service
 blocker=jobmarshal-smoke-blocker.service
 anchor=jobmarshal-smoke-anchor.timer
+calendar=jobmarshal-smoke-calendar.timer
 request="jobmarshal-request@$job"
 template=jobmarshal-request@.service
 dispatcher=jobmarshal-smoke-dispatch.service
 recovery=jobmarshal-smoke-dispatch.timer
 cleanup() {
     systemctl stop "$anchor" "$request" "$job" "$blocker" "$recovery" "$dispatcher" || true
+    rm -f "/run/systemd/system/$calendar"
     rm -f "/run/systemd/system/$dispatcher" "/run/systemd/system/$recovery"
     rm -f "/run/systemd/system/$job" "/run/systemd/system/$blocker" "/run/systemd/system/$anchor" "/run/systemd/system/$template"
     systemctl daemon-reload
@@ -43,6 +45,13 @@ CONFIG
 run() {
     "$binary" --config "$work/config.json" --state-dir "$work/state" "$@"
 }
+# Expand the loaded rule without activating this timer or its service.
+printf '[Timer]\nOnCalendar=*-*-* *:00/5:00 UTC\nUnit=%s\n' "$job" > "/run/systemd/system/$calendar"
+systemctl daemon-reload
+run calendar --timer "$calendar" --since 1704067200 --before 1704153600 |
+    python3 -c 'import json,sys; assert json.load(sys.stdin) == list(range(1704067200,1704153600,300))'
+run calendar --on-calendar '04:00 Europe/Berlin' --since 1711756800 --before 1711929600 |
+    python3 -c 'import json,sys; assert json.load(sys.stdin) == [1711767600,1711850400]'
 install -m 755 "$binary" "$work/jobmarshal"
 cat > "$work/submit" <<WRAPPER
 #!/bin/sh

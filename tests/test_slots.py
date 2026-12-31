@@ -6,7 +6,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from jobmarshal import queue, slots
+from unittest.mock import patch
+
+from jobmarshal import calendar_slots, queue, slots
 
 
 UNIT = "export.service"
@@ -19,6 +21,37 @@ def event(sequence, state, requested, at, attempt=0, **extra):
 
 def receipt(slot, status, **extra):
     return dict(unit=UNIT, slot=slot, status=status, **extra)
+
+
+class Calendar(unittest.TestCase):
+    def test_timezone_and_window_boundaries(self):
+        output = """Normalized form: *-*-* *:00:00
+Next elapse: Sun 2023-12-31 19:00:00 EST
+(in UTC): Mon 2024-01-01 00:00:00 UTC
+Iteration #2: Sun 2023-12-31 20:00:00 EST
+(in UTC): Mon 2024-01-01 01:00:00 UTC"""
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = output
+            self.assertEqual(calendar_slots.expand(["hourly", "hourly"], 1704067200, 1704070800), [1704067200])
+            self.assertIn("--base-time=@1704067199", run.call_args.args[0])
+
+    def test_exhaustion_and_unknown_forms(self):
+        self.assertEqual(calendar_slots.parse("Normalized form: once\nNext elapse: never"), [])
+        for output in ("", "Next elapse: never", "Normalized form: *:*:00.500000\nNext elapse: never",
+                       "Normalized form: daily\nIteration #2: Mon 2024-01-01 00:00:00 UTC",
+                       "Normalized form: daily\nNext elapse: Mon 2024-01-01 00:00:00 EST"):
+            with self.assertRaises(ValueError):
+                calendar_slots.parse(output)
+
+    def test_loaded_calendar_only(self):
+        raw = "LoadState=loaded\nTimersCalendar={ OnCalendar=Mon *-*-* 06:00:00 UTC ; next_elapse=n/a }"
+        with patch("jobmarshal.systemd.systemctl", return_value=raw) as show:
+            self.assertEqual(calendar_slots.rules("export.timer"), ["Mon *-*-* 06:00:00 UTC"])
+            for invalid in (raw + "\nTimersMonotonic={ OnBootSec=1s }", raw.replace("loaded", "error"),
+                            raw + "\nTimersCalendar=unknown"):
+                show.return_value = invalid
+                with self.assertRaises(ValueError):
+                    calendar_slots.rules("export.timer")
 
 
 class Slots(unittest.TestCase):
