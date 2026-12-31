@@ -106,6 +106,26 @@ def collect(directory, config, now=None, *, include_journal=True):
     return data
 
 
+def single_handover(name, job, config, state, units, resources, schedule, now):
+    """Try one proposed route alongside the real backlog without changing queue state."""
+    jobs = {**config["jobs"], name: job}
+    if job["depends_on"].keys() - jobs.keys():
+        return {"decision": "hold", "reasons": ["dependency outside managed catalogue"]}
+    trial = {**config, "jobs": jobs, "cycle_holds": planning.blocked_graph(jobs, schedule)}
+    row = state.get(name, {})
+    if row.get("state") in queue.RUNNING | {"uncertain"} or systemd.busy(units[name]):
+        return queue.decision(name, job, trial, state, units, resources,
+                              queue.occupied(jobs, units, state), schedule, now)
+    if row.get("state") not in {"queued", "retry_wait"}:
+        # Keep pause and cooldown state. Never add a request to the live queue.
+        state = {**state, name: {**row, "state": "queued", "requested_at": now}}
+        state[name].pop("queue_deadline_at", None)
+    for candidate, decision in queue.admission_order(trial, state, units, resources, schedule, now):
+        if candidate == name:
+            return decision
+    return {"decision": "hold", "reasons": ["candidate unavailable"]}
+
+
 def apply_predictions(config, jobs, snapshot, schedule, now):
     state = snapshot["jobs"]
     units = snapshot["units"].copy()
@@ -139,6 +159,9 @@ def apply_predictions(config, jobs, snapshot, schedule, now):
         item["shadow"] = queue.decision(name, job, context, state, units, snapshot["resources"],
                                         active if managed else simulated, schedule, now)
         item["shadow"]["simultaneous"] = simultaneous[name]
+        if name in config["shadow_jobs"]:
+            item["shadow"]["single_handover"] = single_handover(
+                name, job, config, state, units, snapshot["resources"], schedule, now)
 
 
 def preview(directory, config, now, record=False):

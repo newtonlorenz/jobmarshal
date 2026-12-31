@@ -525,6 +525,8 @@ function detail(job) {
     pane.append(el("h3", job.managed ? "Admission forecast" : "Shadow policy"),
       el("p", [readable(job.shadow.decision), ...(job.shadow.reasons || [])].join(" · ")),
       facts([
+        ["If only this job transfers", job.shadow.single_handover &&
+          [readable(job.shadow.single_handover.decision), ...(job.shadow.single_handover.reasons || [])].join(" · ")],
         ["If all jobs request a start", job.shadow.simultaneous &&
           [readable(job.shadow.simultaneous.decision), ...(job.shadow.simultaneous.reasons || [])].join(" · ")],
         ["Predicted memory", job.shadow.predicted_mib ? memory(job.shadow.predicted_mib) : null],

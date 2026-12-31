@@ -26,7 +26,8 @@ def snapshot():
                        "next": (now + 91) * 1000000, "cadence": [{"kind": "OnUnitInactive", "value": "5min"}]}]}
     shadow = {**job, "unit": "prepare-archive-" + "x" * 70 + ".service", "managed": False,
               "description": '<img src="bad">', "queue": {}, "state": "running",
-              "shadow": {"decision": "hold", "reasons": ["Waiting for disk space"]}}
+              "shadow": {"decision": "hold", "reasons": ["Waiting for disk space"],
+                         "single_handover": {"decision": "hold", "reasons": ["Shared lane busy"]}}}
     host = {"name": "worker", "jobs": [job, shadow], "checked_at": now, "max_parallel": 2,
             "resources": {"available_mib": 1234, "load1": 0.6, "cpu_count": 4,
                           "locks": {"/srv/work": {"held": True, "pid": 42}}},
@@ -98,6 +99,11 @@ def exercise(chrome, width):
             page.get_by_text("Truncated: failures").wait_for()
         if path := os.environ.get("DASHBOARD_SHOTS"):
             page.screenshot(path=f"{path}/{width}-{tab}.png")
+    page.locator("#filter").select_option("shadow")
+    page.locator("#content .job-button").press("Enter")
+    page.locator("dialog[open]").get_by_text("If only this job transfers").wait_for()
+    page.locator("dialog[open]").get_by_text("Shared lane busy", exact=False).wait_for()
+    page.keyboard.press("Escape")
     page.locator("#filter").select_option("managed")
     page.locator("#query").fill("archive")
     page.locator("#content .job-button").press("Enter")

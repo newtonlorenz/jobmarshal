@@ -395,6 +395,31 @@ class QueueTests(unittest.TestCase):
                 self.tick(10060)
                 self.assertEqual(self.host.starts, [AUDIT, BACKUP])
 
+    def test_single_handover_uses_real_backlog_and_ignores_unrelated_shadow_lane(self):
+        from jobmarshal import inventory
+        config = queue.policy({"max_parallel": 2, "jobs": {AUDIT: {"priority": 95}},
+                               "shadow_jobs": {BACKUP: {"locks": ["/heavy.lock"]}, IMPORT: {}}})
+        self.host.data[IMPORT]["ActiveState"] = "activating"
+        items = [{"unit": BACKUP, "managed": False}]
+        data = {"jobs": {}, "units": self.host.data, "resources": self.host.resources([])}
+
+        def trial():
+            inventory.apply_predictions(config, items, data, {}, 100)
+            return items[0]["shadow"]["single_handover"]
+
+        self.assertEqual(trial()["decision"], "eligible")
+        self.assertEqual(items[0]["shadow"]["decision"], "hold")
+        self.assertEqual(data["jobs"], {})
+        data["jobs"][AUDIT] = {"state": "queued", "requested_at": 10}
+        self.assertEqual(trial()["reasons"], ["lane occupied: default"])
+        self.assertNotIn(BACKUP, data["jobs"])
+        data["jobs"].clear()
+        data["resources"]["locks"]["/heavy.lock"]["held"] = True
+        self.assertEqual(trial()["reasons"], ["lock: /heavy.lock"])
+        config["shadow_jobs"][BACKUP]["depends_on"] = {IMPORT: 300}
+        self.assertEqual(trial()["reasons"], ["dependency outside managed catalogue"])
+        self.assertEqual(self.host.starts, [])
+
     def test_simultaneous_preview_reserves_lanes_and_cpu_without_dispatch(self):
         from jobmarshal import inventory
         config = queue.policy({"max_parallel": 3, "shadow_jobs": {

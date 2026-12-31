@@ -363,7 +363,7 @@ def decision(name, job, config, state, units, resources, active, timers, now):
             reasons.append(f"protected request: {protected}")
     reasons.extend(planning.constraints(name, job, config, state, units, resources, active, now))
     return {"decision": "hold" if reasons else "eligible",
-            "reasons": reasons, "predicted_mib": planning.estimate(job, row, now),
+            "reasons": list(dict.fromkeys(reasons)), "predicted_mib": planning.estimate(job, row, now),
             "recent_max_seconds": max(row.get("successful_durations", []), default=None)}
 
 

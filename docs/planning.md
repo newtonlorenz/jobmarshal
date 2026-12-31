@@ -31,7 +31,13 @@ sudo jobmarshal shadow --record
 sudo jobmarshal agent-check
 ```
 
-A preview asks what could start *now* in isolation. Its nested `simultaneous`
+A preview asks what could start now with the proposed catalogue active.
+For an explicit `shadow_jobs` entry, `single_handover` instead models moving
+just that service into the managed catalogue. It places one hypothetical
+request alongside the current queue, including older work, priority, locks
+and resource reservations. A dependency still in shadow blocks that move.
+External services count through observed resources, locks and explicit
+`block_units`. Prefix-only discovery does not supply a reviewed policy. The nested `simultaneous`
 decision shows what would happen if every candidate asked at once, using the
 same ordered reservations as live dispatch. A `reserve_before` window also
 protects the timer's managed target while its request waits or runs, even
