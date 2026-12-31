@@ -110,7 +110,7 @@ def exercise(chrome, width):
             page.get_by_text("75.0%").wait_for()
             page.get_by_text("Truncated: failures").wait_for()
             page.get_by_text("Declare a reservation.", exact=False).wait_for()
-            page.get_by_text("Trial active", exact=True).wait_for()
+            page.locator(".row").filter(has_text="memory mib 700").filter(has_text="Trial active").wait_for()
         if path := os.environ.get("DASHBOARD_SHOTS"):
             page.screenshot(path=f"{path}/{width}-{tab}.png")
     page.locator("#filter").select_option("shadow")
