@@ -118,6 +118,31 @@ class Slots(unittest.TestCase):
         with self.assertRaises(ValueError):
             slots.reconcile(UNIT, [10], decisions, 35, submissions=[dict(proof[0], cost_usd=float("nan"))])
 
+    def test_merged_triggers_are_durable_without_becoming_executions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for stamp in (10, 21, 31):
+                queue.request(directory, {UNIT: {}}, UNIT, stamp)
+            events = queue.decisions(directory, UNIT)["events"]
+            from jobmarshal import trail
+            self.assertEqual(trail.search(directory, UNIT, classification="coalesced")["matched"], 2)
+            self.assertEqual([e["at"] for e in events if e.get("coalesced")], [21, 31])
+            events += [event(4, "starting", 10, 35, 1),
+                       event(5, "succeeded", 10, 38, 1, verification="verified")]
+            result = slots.reconcile(UNIT, [10, 20, 30, 40], events, 80, exclusive=True)
+            self.assertEqual(result["counts"], {"verified": 1, "coalesced": 2, "missing": 1})
+            self.assertEqual(result["slots"][1]["owner_requested_at"], 10)
+            self.assertEqual(result["verified_fraction"], 0.25)
+            subset = slots.reconcile(UNIT, [20], events, 80, exclusive=True, before=30)
+            self.assertEqual(subset["counts"], {"coalesced": 1})
+
+    def test_multiple_submissions_in_one_exclusive_slot_are_ambiguous(self):
+        events = [event(1, "queued", 10, 10), event(2, "queued", 10, 11, coalesced=True),
+                  event(3, "queued", 10, 20, coalesced=True), event(4, "queued", 10, 20, coalesced=True)]
+        result = slots.reconcile(UNIT, [10, 20], events, 80, exclusive=True)
+        self.assertEqual(result["counts"], {"unknown": 2})
+        self.assertTrue(result["coverage_partial"])
+
     def test_unproven_start_does_not_count_as_verified(self):
         events = [event(1, "queued", 10, 10), event(2, "succeeded", 10, 12, 1, verification="verified")]
         result = slots.reconcile(UNIT, [10], events, 75, exclusive=True)

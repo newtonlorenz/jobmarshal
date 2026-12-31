@@ -78,6 +78,20 @@ class Stress(unittest.TestCase):
             self.assertEqual(bucket["succeeded"], 1)
         self.assertEqual(self.host.starts, [BACKUP])
 
+        cursor = merged = 0
+        series = {"runs": []}
+        while True:
+            page = queue.decisions(self.directory, BACKUP, after=cursor, limit=113)
+            self.assertFalse(page["gap"])
+            merged += sum(e.get("coalesced", False) for e in page["events"])
+            history.ingest(series, {"events": page["events"]}, 102)
+            if not page["more"]:
+                break
+            cursor = page["events"][-1]["sequence"]
+        self.assertEqual(merged, 18 * SCALE - 1)
+        self.assertEqual(len(series["runs"]), 1)
+        self.assertEqual(series["runs"][0]["state"], "succeeded")
+
     def test_process_death_cannot_replay_an_ambiguous_dispatch(self):
         config = queue.policy({"jobs": {BACKUP: {}}})
         for accepted in (False, True):

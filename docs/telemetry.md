@@ -96,3 +96,13 @@ started afterwards and both identities match the observations. Partial
 coverage, missing evidence, intervening failures and multiple restarts
 keep the restart warning. A clean cycle resets the stability period.
 Check application progress and outputs independently.
+
+
+## Merged submissions
+
+A decision with `coalesced: true` records a submission that joined existing
+work. Its `at` is the submission time. Its state, request time and attempt
+belong to the original work. Count the submission once by sequence and
+never treat it as another dispatch. Bursts consume log capacity faster.
+Use `jobmarshal trail export.service --classification coalesced` to inspect
+merged requests. Check for log gaps before assigning scheduled outcomes.

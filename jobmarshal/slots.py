@@ -18,6 +18,7 @@ def _second(value):
 def _requests(unit, events, now, first_slot):
     """Distinguish multiple requests in one second and ignore repeated terminal updates."""
     runs = defaultdict(list)
+    merged = []
     previous = None
     gap = False
     current = None
@@ -42,6 +43,9 @@ def _requests(unit, events, now, first_slot):
             continue
         if _second(requested) > at:
             raise ValueError("decision predates request")
+        if event.get("coalesced") is True:
+            merged.append((at, requested))
+            continue
         if state == "queued" and (not current or current["requested_at"] != requested
                                   or current["status"] not in {"outstanding", "paused"}):
             current = {"requested_at": requested, "status": "outstanding", "attempts": 0}
@@ -79,7 +83,7 @@ def _requests(unit, events, now, first_slot):
             current["status"] = "paused" if event.get("paused") and state in {"queued", "retry_wait"} else "outstanding"
         else:
             current["status"] = "unknown"
-    return runs, gap
+    return runs, merged, gap
 
 
 def reconcile(unit, expected, events, now, *, grace_seconds=30, submissions=None,
@@ -93,7 +97,7 @@ def reconcile(unit, expected, events, now, *, grace_seconds=30, submissions=None
         raise ValueError("before must follow the final exclusive slot")
     if submissions is not None and (exclusive or not isinstance(submissions, list)):
         raise ValueError("supply either a submission list or exclusive schedule mode")
-    runs, incomplete = _requests(unit, events, now, expected[0])
+    runs, merged, incomplete = _requests(unit, events, now, expected[0])
     gap = gap or incomplete
     evidence = {}
     measurements = {}
@@ -125,6 +129,18 @@ def reconcile(unit, expected, events, now, *, grace_seconds=30, submissions=None
             index = bisect_right(expected, request) - 1
             if index >= 0 and (before is None or request < before):
                 evidence.setdefault(expected[index], []).append(request)
+
+        for submitted, owner in merged:
+            index = bisect_right(expected, submitted) - 1
+            if index >= 0 and (before is None or submitted < before):
+                slot = expected[index]
+                # Multiple submissions in one slot violate exclusive attribution.
+                if slot in evidence:
+                    evidence[slot] = "unknown"
+                    measurements.pop(slot, None)
+                else:
+                    evidence[slot] = "coalesced"
+                    measurements[slot] = {"coalesced_at": submitted, "owner_requested_at": owner}
 
     rows = []
     for slot in expected:

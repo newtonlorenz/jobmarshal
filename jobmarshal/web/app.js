@@ -297,7 +297,7 @@ function timeline(jobs) {
     .sort((a, b) => b.event.at - a.event.at || b.event.sequence - a.event.sequence);
   const history = panel("Recent queue events");
   for (const { job, event } of events.slice(0, 50)) {
-    history.append(row(jobButton(job), [job.host, readable(event.state), event.reason].filter(Boolean).join(" · "),
+    history.append(row(jobButton(job), [job.host, eventLabel(event), event.reason].filter(Boolean).join(" · "),
       stamp(event.at * 1000)));
   }
   if (!events.length) history.append(empty("No queue events reported."));
@@ -538,9 +538,13 @@ function detail(job) {
   if (q.events?.length) {
     pane.append(el("h3", "Queue history"));
     for (const event of [...q.events].reverse()) {
-      pane.append(row(el("strong", readable(event.state)), event.reason, stamp(event.at * 1000)));
+      pane.append(row(el("strong", eventLabel(event)), event.reason, stamp(event.at * 1000)));
     }
   }
+}
+
+function eventLabel(event) {
+  return event.coalesced ? "Request merged" : readable(event.state);
 }
 
 function updateFreshness() {

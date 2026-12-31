@@ -18,7 +18,8 @@ def snapshot():
               "last_run": {"wait_seconds": 19, "duration_seconds": 373, "attempt": 1,
                            "finished_at": now - 41, "verification": "verified", "exit_status": 0},
               "daily": {"2026-03-05": {"requests": 4, "succeeded": 3, "verified": 2}},
-              "events": [{"state": "succeeded", "at": now - 41, "sequence": 4}]}
+              "events": [{"state": "running", "coalesced": True, "at": now - 60, "sequence": 3},
+                         {"state": "succeeded", "at": now - 41, "sequence": 4}]}
     job = {"unit": UNIT, "description": "Copy archive to a separate volume", "managed": True,
            "policy": {"lane": "backup", "max_attempts": 1, "depends_on": {"source.service": 3600}},
            "queue": queues, "state": "scheduled", "systemd": {},
@@ -94,6 +95,8 @@ def exercise(chrome, width):
         page.locator("#content").get_by_text(expected, exact=False).first.wait_for()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
         assert not page.locator("#content img").count()
+        if tab == "timeline":
+            page.locator("#content").get_by_text("Request merged", exact=False).first.wait_for()
         if tab == "intelligence":
             page.get_by_text("75.0%").wait_for()
             page.get_by_text("Truncated: failures").wait_for()

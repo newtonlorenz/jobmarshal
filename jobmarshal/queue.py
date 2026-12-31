@@ -148,7 +148,7 @@ def decisions(directory, unit, after=0, through=None, limit=200):
         return logbook.page(directory, unit, state[unit], after, through, limit)
 
 
-def record(unit, row, now):
+def record(unit, row, now, *, coalesced=False):
     if row["state"] == "uncertain" and "resolution_id" not in row:
         row["resolution_id"] = secrets.token_hex(16)
     events = row.setdefault("events", [])
@@ -171,7 +171,12 @@ def record(unit, row, now):
         for field in ("committed", "work_status", "completed_at"):
             if field in row["last_run"]:
                 event[field] = row["last_run"][field]
-    if events and all(events[-1].get(key) == value for key, value in event.items()):
+    # A merged submission is evidence of a trigger, not a new job state.
+    # Preserve the owning request and attempt for existing history readers.
+    if coalesced:
+        event["coalesced"] = True
+        event["classification"] = "coalesced"
+    elif events and all(events[-1].get(key) == value for key, value in event.items()):
         return
     sequence = events[-1]["sequence"] + 1 if events else 1
     events.append({**event, "at": now, "sequence": sequence})
@@ -216,6 +221,7 @@ def request(directory, jobs, unit, now, resolve=False, expected_resolution=None)
             raise ValueError("the uncertain attempt changed; inspect its current receipt")
         if row and row["state"] not in TERMINAL | {"idle"} and not resolve:
             count(row, "coalesced")
+            record(unit, row, now, coalesced=True)
             save(path, state)
             return row
         state[unit] = new_request(row or {}, now)

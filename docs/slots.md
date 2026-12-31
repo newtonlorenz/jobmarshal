@@ -45,12 +45,19 @@ evidence for that slot. A daily count alone cannot identify which trigger
 was merged. A receipt can include measured `cost_usd` and
 `memory_full_avg60` (0–100) for the scorecard. Omit unknown measurements.
 
-For a service with one schedule and no manual starts, coalescing or
-submissions crossing into the next slot, substitute `--exclusive` for
+For a service with one schedule and no manual starts or submissions crossing
+into the next slot, substitute `--exclusive` for
 `--submissions receipts.json`. This attributes each queue request to its
 preceding calendar mark. For a historical interval, use `--before 1800000900`
 to exclude later requests. Completions after that boundary still count.
 Only use this mode with evidence the service was managed throughout.
+
+Hosts recording `coalesced: true` preserve each merged submission at its own
+event time. In exclusive mode the slot reports `coalesced_at` and
+`owner_requested_at`. Only the original request can earn a verified result.
+Multiple submissions in one slot are ambiguous and count as unknown. Hosts
+through 0.9.0 recorded only daily merge totals. For those windows, require
+independent trigger receipts whenever merges were possible.
 
 A late submission arrived strictly after the grace period. First wait
 starts at queue submission. Completion delay ends when the dispatcher
