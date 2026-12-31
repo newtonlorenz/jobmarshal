@@ -174,6 +174,9 @@ jobmarshal github OWNER/REPO --workflow tests.yml --limit 100 --runner-details 2
 
 Daemon observations can reveal restarts. Check application progress separately.
 Runner details use extra read-only GitHub requests and report partial coverage.
+`runs_without_jobs` lists runs whose complete job response was empty at
+inspection time. Check their status before attributing delays to a runner.
+An unassigned job has a job record. Failed lookups count as partial coverage.
 See [planning](docs/planning.md) for deadlines, recurrence and upstream lag,
 and [outcomes](docs/outcomes.md) for per-attempt receipts and replay safety.
 

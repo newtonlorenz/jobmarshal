@@ -57,7 +57,14 @@ def inspect(repository, runs):
         except (OSError, KeyError, ValueError, subprocess.SubprocessError):
             return [], True
 
+    runs = list(runs)
     with ThreadPoolExecutor(max_workers=3) as pool:
         pages = list(pool.map(read, runs))
+    # A complete empty page can precede assignment or follow cancellation.
+    # A failed lookup provides no such evidence.
+    empty = [{"run_id": int(run["databaseId"]), "status": run.get("status"),
+              "conclusion": run.get("conclusion")}
+             for run, (jobs, partial) in zip(runs, pages) if not jobs and not partial]
     return {**summarise([job for jobs, _ in pages for job in jobs]),
+            "runs_without_jobs": empty,
             "sampled_runs": len(pages), "partial_runs": sum(partial for _, partial in pages)}

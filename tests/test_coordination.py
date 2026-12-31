@@ -192,6 +192,27 @@ class Capacity(unittest.TestCase):
 
 
 class WorkflowAdvice(unittest.TestCase):
+    def test_run_without_jobs_is_distinct_from_failed_lookup_and_unassigned_job(self):
+        from unittest.mock import patch
+        from jobmarshal.ci_report import inspect
+
+        def response(command, **kwargs):
+            if "/runs/1/" in command[-1]:
+                return b'{"total_count":0,"jobs":[]}'
+            if "/runs/2/" in command[-1]:
+                return b'{"total_count":1,"jobs":[{"conclusion":"cancelled"}]}'
+            raise OSError("unavailable")
+
+        runs = [{"databaseId": i, "status": "completed", "conclusion": "cancelled"}
+                for i in (1, 2, 3)]
+        with patch("subprocess.check_output", side_effect=response):
+            report = inspect("example/repo", runs)
+        self.assertEqual(report["runs_without_jobs"], [
+            {"run_id": 1, "status": "completed", "conclusion": "cancelled"}])
+        self.assertEqual(report["partial_runs"], 1)
+        self.assertEqual(report["runners"][0]["jobs"], 1)
+        self.assertEqual(report["runners"][0]["runner"], "unassigned")
+
     def test_runner_timings_are_separate_from_failures_and_cancellations(self):
         from jobmarshal.ci_report import summarise
         job = {"runner_name": "east", "name": "tests", "conclusion": "failure",
