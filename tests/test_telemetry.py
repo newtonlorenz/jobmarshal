@@ -87,6 +87,22 @@ class Journal(unittest.TestCase):
         self.assertEqual(report["incidents"][0]["count"], telemetry.LIMITS[telemetry.UNIT_FAILED])
         self.assertFalse(report["incidents"][0]["later_activation"])
 
+    def test_restarting_daemon_with_no_timer_is_visible_between_failures(self):
+        self.job.update(managed=False, timers=[], state="running")
+        service = self.job["systemd"] = {"Restart": "always", "NRestarts": "2"}
+        failures = failed(600) + failed(120) + failed(60)
+        for substate in ("auto-restart", "auto-restart-queued", "running"):
+            service["SubState"] = substate
+            self.assertEqual(self.problems(failures, started(30)), ["recent_automatic_restarts"])
+        self.assertEqual(self.problems(failed(600) + failed(360) + failed(301), started(300)), [])
+        self.assertEqual(self.problems(failed(80) + failed(60)), [])
+        self.assertEqual(self.problems(), [])
+        for count in ("0", "1", "unknown", None):
+            service["NRestarts"] = count
+            self.assertEqual(self.problems(failures), [])
+        service.update(NRestarts="53", Restart="no")
+        self.assertEqual(self.problems(failures), [])
+
     def test_request_target_failures_and_unrecorded_submissions(self):
         self.assertEqual(self.problems(), [])  # last trigger can predate routing through JobMarshal
         self.assertEqual(self.problems(failed(599, unit=TARGET)), ["missing_submission"])

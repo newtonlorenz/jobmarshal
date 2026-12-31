@@ -145,12 +145,25 @@ def issues(snapshot):
     problems = []
     for job in snapshot["jobs"]:
         problems.extend(timer_issues(job, activity, snapshot["checked_at"]))
+        unit = job["unit"]
+        stats = activity.get(unit, {})
+        service = job.get("systemd", {})
+        # systemd reports a restarting daemon as activating or running, even
+        # while it is repeatedly exiting. NRestarts alone can be months old.
+        restarts = str(service.get("NRestarts") or "0")
+        last = stats.get("last_failure_at")
+        if (service.get("SubState") in {"auto-restart", "auto-restart-queued", "running"}
+                and service.get("Restart") not in {None, "", "no"}
+                and len(restarts) <= 10 and restarts.isdecimal() and int(restarts) >= 2
+                and stats.get("failures", 0) >= 3 and last and 0 <= snapshot["checked_at"] - last <= GRACE):
+            problems.append({"unit": unit, "problem": "recent_automatic_restarts",
+                             "count": stats["failures"], "at": last,
+                             "guidance": "Check the first failure and sustained progress after restart. "
+                                         "Do not start a second instance."})
         if job.get("state") != "failed" or job.get("managed"):
             continue
         if not (job.get("shadow") or any(t.get("active") == "active" for t in job.get("timers", []))):
             continue
-        unit = job["unit"]
-        stats = activity.get(unit, {})
         if stats.get("failures", 0) >= 2:
             result = job.get("systemd", {}).get("Result", "")
             problems.append({"unit": unit, "problem": "repeated_service_failure",

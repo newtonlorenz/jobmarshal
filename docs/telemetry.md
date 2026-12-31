@@ -21,7 +21,13 @@ host and their timer targets.
   cap failures at 4,096 and activations at 20,480 with five seconds each.
 
 Agent checks flag a still-failed, repeatedly failing scheduled or shadow
-service. Historical incidents remain available after recovery. For managed
+service. A daemon can be running between crashes. `recent_automatic_restarts`
+flags a running or auto-restarting service with restart policy enabled,
+at least two automatic restarts and at least three observed failures in
+the last day, the latest within five minutes. The count is observed failures,
+not a count of restarts. A recent recovery can also meet this threshold.
+Check the first failure and sustained progress before acting. Historical
+incidents remain available after the warning expires. For managed
 jobs, the check also flags timer or completion-relative deadlines more than
 five minutes overdue and triggers with no corresponding queue entry. The latter requires a previous
 managed completion or fresh request-unit evidence, since timer history can
