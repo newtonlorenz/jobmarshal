@@ -95,6 +95,12 @@ blocked even across clock corrections and duplicate submissions. Inspect
 the work before changing the policy to `run` to release it. Leave the
 deadline at zero for no limit.
 
+Set `"guaranteed": true` on short, time-critical work. It ignores the parallel
+limit, the shared memory reserve and the CPU slot limit, so queued or running
+background jobs cannot delay it. Its own `min_available_mib`, pressure and load
+thresholds still apply, as do its lane, locks and conflicts. Other jobs still
+count what it uses. Priority alone orders the queue and never frees a slot.
+
 A managed dependency must also be managed. Cycles are rejected. Dependencies
 require the latest request to have succeeded within the configured seconds.
 Freshness uses the service exit clock on the same boot. A late dispatcher

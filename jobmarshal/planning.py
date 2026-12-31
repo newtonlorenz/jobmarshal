@@ -11,7 +11,7 @@ DEFAULTS = {
     "lane": "default", "depends_on": {}, "after_completion_seconds": 0,
     "use_exit_clock": False, "after_start_seconds": 0, "boot_delay_seconds": None, "first_delay_seconds": None,
     "max_queue_seconds": 0, "late_policy": "run", "upstream_receipt": None,
-    "memory_mib": 0, "cpu_slots": 0, "max_load_per_cpu": None, "batch": None,
+    "memory_mib": 0, "cpu_slots": 0, "max_load_per_cpu": None, "batch": None, "guaranteed": False,
 }
 
 
@@ -22,6 +22,8 @@ def bounded(value, low, high):
 def validate(job):
     deps = job["depends_on"]
     load = job["max_load_per_cpu"]
+    if type(job["guaranteed"]) is not bool:
+        raise ValueError("guaranteed must be a boolean")
     if not (
         isinstance(job["lane"], str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", job["lane"])
         and isinstance(deps, dict) and all(bounded(age, 1, 31536000) for age in deps.values())
@@ -219,12 +221,16 @@ def constraints(name, job, config, state, units, resources, active, now):
     required = estimate(job, row, now)
     pending = 0
     slots = job["cpu_slots"]
-    if len(active) >= config["max_parallel"]:
+    # A guaranteed job never waits for shared capacity. Its own thresholds, lane, locks and conflicts still apply,
+    # and other jobs still count what it uses.
+    shared = not job["guaranteed"]
+    if shared and len(active) >= config["max_parallel"]:
         reasons.append("another managed job is active" if config["max_parallel"] == 1 else "parallel limit")
     for other in sorted(active):
         peer = config["jobs"][other]
-        # An adaptive limit of one can grow, so report the real conflict rather than the limit.
-        if config["max_parallel"] > 1 or config.get("adaptive_parallel"):
+        # An adaptive limit of one can grow, so report the real conflict rather than the limit. A guaranteed job is not
+        # stopped by the limit, so only these rules keep it apart.
+        if config["max_parallel"] > 1 or config.get("adaptive_parallel") or not shared:
             if job["lane"] == peer["lane"]:
                 reasons.append(f"lane occupied: {job['lane']}")
             if set(job["locks"]).intersection(peer["locks"]):
@@ -239,12 +245,12 @@ def constraints(name, job, config, state, units, resources, active, now):
         slots += peer["cpu_slots"]
     available = resources.get("available_mib")
     budget = pending + required + config["reserve_mib"]
-    if budget and (available is None or available < budget):
+    if shared and budget and (available is None or available < budget):
         reasons.append("predicted memory demand")
     if pending and available is not None and available - pending < job["min_available_mib"]:
         reasons.append("available memory after reservations")
     cpus = resources.get("cpu_count") or 0
-    if slots > cpus:
+    if shared and slots > cpus:
         reasons.append("CPU slot limit")
     load = job["max_load_per_cpu"]
     if load is not None and (not cpus or resources.get("load1") is None or resources["load1"] > load * cpus):

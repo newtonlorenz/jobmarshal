@@ -158,6 +158,35 @@ class Recovery(Case):
         self.assertEqual(len(row["recent_runs"]), evidence.LIMIT)
 
 
+class Guaranteed(Case):
+    def start(self, **job):
+        self.setUp()
+        config = queue.policy({"max_parallel": 1, "reserve_mib": 2000, "jobs": {
+            BACKUP: {"lane": "a", "memory_mib": 100}, AUDIT: {"lane": "b", "guaranteed": True, **job}}})
+        self.host.free = 3000
+        self.request(config, 100)
+        self.tick(config, 100)
+        self.host.free = 500
+        self.request(config, 110, AUDIT)
+        row = self.tick(config, 110)[AUDIT]
+        self.assertEqual(self.host.starts[0], BACKUP)
+        return len(self.host.starts) == 2, row["reason"]
+
+    def test_full_slots_and_the_shared_reserve_never_hold_it(self):
+        self.assertTrue(self.start()[0])
+        self.assertFalse(self.start(guaranteed=False)[0])
+        with self.assertRaises(ValueError):
+            self.policy(guaranteed=1)
+
+    def test_its_own_thresholds_and_exclusions_still_apply(self):
+        for rule, reason in (({"min_available_mib": 600}, "available memory"), ({"lane": "a"}, "lane occupied: a"),
+                             ({"block_units": [BACKUP]}, f"conflicts with {BACKUP}")):
+            with self.subTest(rule=rule):
+                started, why = self.start(**rule)
+                self.assertFalse(started)
+                self.assertIn(reason, why)
+
+
 class Adaptive(Case):
     def config(self, ceiling=8, low=2):
         return queue.policy({"max_parallel": ceiling, "jobs": {},

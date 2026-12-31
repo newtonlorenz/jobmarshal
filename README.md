@@ -15,16 +15,16 @@ existing service under its configured account and resource limits.
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.12.0).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.12.1).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.12.0
-curl -fLO "$base/jobmarshal-0.12.0.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.12.1
+curl -fLO "$base/jobmarshal-0.12.1.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.12.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.12.0.tgz
+grep '  jobmarshal-0.12.1.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.12.1.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
