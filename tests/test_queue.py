@@ -228,6 +228,27 @@ class QueueTests(unittest.TestCase):
         self.assertIn("protected schedule unavailable: audit.timer", rows[BACKUP]["reason"])
         self.assertEqual(self.host.starts, [AUDIT])
 
+    def test_upgrade_does_not_repeat_old_completion_when_dispatch_metadata_is_added(self):
+        self.request(AUDIT)
+        self.tick(100)
+        self.host.finish(AUDIT)
+        self.tick(120)
+        with queue.locked(self.directory) as (path, state):
+            row = state[AUDIT]
+            self.assertEqual(row["state"], "succeeded")
+            for event in row["events"]:
+                event.pop("first_start", None)
+            queue.save(path, state)
+        before = queue.feedback(self.directory)
+        self.tick(140)
+        self.assertEqual(queue.feedback(self.directory), before)
+        self.assertEqual(self.host.starts, [AUDIT])
+        queue.set_paused(self.directory, self.config["jobs"], AUDIT, True, 141)
+        changed = queue.feedback(self.directory)[-1]
+        self.assertTrue(changed["paused"])
+        self.assertEqual(changed["first_start"], 100)
+        self.assertEqual(changed["sequence"], before[-1]["sequence"] + 1)
+
     def test_feedback_reports_changes_once_with_a_stable_bounded_cursor(self):
         self.request(BACKUP)
         self.host.locked = True

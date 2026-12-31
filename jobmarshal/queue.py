@@ -163,8 +163,6 @@ def record(unit, row, now, *, coalesced=False):
         "exit_status": row.get("exit_status"),
         "result": row.get("result"),
     }
-    if row.get("attempts") == 1 and "started_at" in row:
-        event["first_start"] = row["started_at"]
     if "queue_deadline_at" in row:
         event["queue_deadline_at"] = row["queue_deadline_at"]
     if row["state"] in TERMINAL | {"uncertain"} and row.get("last_run", {}).get("finished_at") == row.get("finished_at"):
@@ -180,6 +178,9 @@ def record(unit, row, now, *, coalesced=False):
         event["classification"] = "coalesced"
     elif events and all(events[-1].get(key) == value for key, value in event.items()):
         return
+    # Enrich new events only. An upgrade must not re-emit an old completion.
+    if row.get("attempts") == 1 and "started_at" in row:
+        event["first_start"] = row["started_at"]
     sequence = events[-1]["sequence"] + 1 if events else 1
     events.append({**event, "at": now, "sequence": sequence})
     del events[:-32]
