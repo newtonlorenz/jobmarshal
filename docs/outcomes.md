@@ -95,6 +95,7 @@ must use one attempt with no retry or deferred codes. A non-zero exit,
 timeout or signal also leaves the request uncertain. Future timer requests
 cannot automatically replay it. Check the provider's records before
 explicitly resolving it. The default retains the existing retry policy.
+A job that is safe to repeat can instead [recover at its next request](improving.md#let-repeatable-jobs-recover-by-themselves).
 
 For replay-safe jobs opting into this contract and retry exit codes,
 a retryable exit requires a fresh receipt with the same four identity

@@ -225,6 +225,27 @@ class WorkflowAdvice(unittest.TestCase):
         self.assertEqual(unknown["wait"]["samples"], 0)
         self.assertEqual(report["repeated_steps"][0]["runs"], [1, 2])
 
+    def test_runner_use_wasted_work_and_unstable_jobs_lead_to_specific_advice(self):
+        from jobmarshal.ci_report import summarise
+
+        def job(run, created, start, end, conclusion="success", sha="a", runner="east"):
+            clock = [f"2026-01-01T{m // 60:02}:{m % 60:02}:00Z" for m in (created, start, end)]
+            return {"run_id": run, "name": "tests", "head_sha": sha, "runner_name": runner, "conclusion": conclusion,
+                    "created_at": clock[0], "started_at": clock[1], "completed_at": clock[2],
+                    "steps": [{"name": "unit", "conclusion": conclusion}]}
+
+        busy = [job(1, 0, 0, 20, "failure"), job(2, 0, 20, 40), job(3, 10, 30, 50, "cancelled", "b"),
+                job(4, 10, 50, 60, "failure", "c")]
+        idle = [job(5, 0, 0, 1, sha="d", runner="west"), job(6, 0, 59, 60, sha="e", runner="west")]
+        report = summarise(busy + idle)
+        east, west = report["runners"]
+        self.assertEqual((east["busy_seconds"], east["utilisation"], east["discarded_seconds"]), (3600, 1.0, 1200))
+        self.assertEqual(west["utilisation"], round(2 / 60, 3))
+        self.assertEqual(report["unstable_jobs"], [{"job": "tests", "commits": 1}])
+        self.assertEqual([(a["kind"], a.get("runner")) for a in report["advice"]], [
+            ("runner_saturated", "east"), ("discarded_work", "east"), ("runner_idle_while_waiting", "west"),
+            ("unstable_job", None), ("recurring_failure", None)])
+
     def test_same_branch_does_not_supersede_main_or_another_workflow(self):
         def run(number, **kwargs):
             return {"databaseId": number, "headBranch": "feature", "headSha": str(number), "workflowDatabaseId": 4,

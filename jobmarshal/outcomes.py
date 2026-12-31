@@ -10,6 +10,7 @@ from pathlib import Path
 DEFAULTS = {
     "receipt": None,
     "replay_safe": True,
+    "supersede_uncertain": False,
     "deferred_exit_codes": [],
     "failure_threshold": 0,
     "cooldown_seconds": 900,
@@ -33,6 +34,8 @@ def validate(job):
     spec = job["receipt"]
     if type(job["replay_safe"]) is not bool:
         raise ValueError("replay_safe must be a boolean")
+    if type(job["supersede_uncertain"]) is not bool or (job["supersede_uncertain"] and not job["replay_safe"]):
+        raise ValueError("supersede_uncertain requires a replay-safe job")
     if not job["replay_safe"] and (
             not isinstance(spec, dict) or spec.get("contract") != CONTRACT or codes
             or job["retry_exit_codes"] or job["max_attempts"] != 1):

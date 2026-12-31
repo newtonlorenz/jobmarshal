@@ -153,4 +153,5 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
         })
     return {"host": snapshot["host"], "checked_at": now, "issues": issues, "decisions": decisions,
             "incidents": snapshot.get("incidents", []), "journal": snapshot.get("journal"),
-            "shadow_summary": snapshot.get("shadow_summary", {})}
+            "shadow_summary": snapshot.get("shadow_summary", {}),
+            "recommendations": snapshot.get("recommendations", []), "trials": snapshot.get("trials", {})}

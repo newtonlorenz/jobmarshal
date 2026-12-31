@@ -34,6 +34,10 @@ def snapshot():
                           "locks": {"/srv/work": {"held": True, "pid": 42}}},
             "journal": {"window_start": now - 86400, "window_end": now,
                         "coverage": "partial", "truncated": ["failures"]},
+            "recommendations": [{"unit": UNIT, "kind": "memory_unreserved", "message": "Declare a reservation.",
+                                 "sample": 12, "evidence": {}}],
+            "trials": {"current": {UNIT: {"unit": UNIT, "patch": {"memory_mib": 700}, "status": "active",
+                                           "reason": "match observed peaks"}}, "recent": []},
             "incidents": [{"unit": UNIT, "count": 4, "last_at": now - 510, "result": "timeout"}],
             "advice": {"health": [{"unit": UNIT, "key": "catalogue", "state": "stale"}],
                        "issues": [{"unit": UNIT, "problem": "output_unknown", "key": "catalogue"}],
@@ -105,6 +109,8 @@ def exercise(chrome, width):
         if tab == "intelligence":
             page.get_by_text("75.0%").wait_for()
             page.get_by_text("Truncated: failures").wait_for()
+            page.get_by_text("Declare a reservation.", exact=False).wait_for()
+            page.get_by_text("Trial active", exact=True).wait_for()
         if path := os.environ.get("DASHBOARD_SHOTS"):
             page.screenshot(path=f"{path}/{width}-{tab}.png")
     page.locator("#filter").select_option("shadow")

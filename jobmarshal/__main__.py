@@ -35,7 +35,9 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("/etc/jobmarshal/config.json"))
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobmarshal"))
     commands = parser.add_subparsers(dest="command", required=True)
-    from . import calendar_slots, slots, scorecard, trail
+    from . import advise, calendar_slots, incident, slots, scorecard, trail, trials
+    for module in (advise, incident, trials):
+        module.register(commands)
     coordination.register(commands)
     trail.register(commands)
     calendar_slots.register(commands)

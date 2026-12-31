@@ -15,16 +15,16 @@ existing service under its configured account and resource limits.
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.11.1).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.12.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.11.1
-curl -fLO "$base/jobmarshal-0.11.1.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.12.0
+curl -fLO "$base/jobmarshal-0.12.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.11.1.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.11.1.tgz
+grep '  jobmarshal-0.12.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.12.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -147,6 +147,7 @@ declaring success and track repeated failures even after a later recovery.
 - [Output checks, failure classes and cooldowns](docs/outcomes.md)
 - [Host placement and capacity-aware CI workers](docs/coordination.md)
 - [Service incidents and schedule monitoring](docs/telemetry.md)
+- [Recommendations, reversible policy trials and incident reports](docs/improving.md)
 
 ## Development
 
@@ -176,6 +177,9 @@ Daemon observations can reveal restarts. Check application progress separately.
 Runner details use extra read-only GitHub requests and report partial coverage.
 `runs_without_jobs` lists runs whose complete job response was empty at
 inspection time. Check their status before attributing delays to a runner.
+`utilisation` is each runner's busy share of the sampled window and
+`discarded_seconds` its time on cancelled jobs. `advice` names saturated or idle
+runners, unstable jobs and failures shared by several commits.
 An unassigned job has a job record. Failed lookups count as partial coverage.
 See [planning](docs/planning.md) for deadlines, recurrence and upstream lag,
 and [outcomes](docs/outcomes.md) for per-attempt receipts and replay safety.

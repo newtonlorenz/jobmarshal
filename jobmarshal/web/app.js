@@ -388,6 +388,24 @@ function intelligence(hosts, jobs) {
         state(`× ${incident.count}`, "attention"));
     });
   }
+  const improvements = panel("Improvements", muted("Based on finished runs on each host. Nothing changes until someone acts."));
+  for (const host of hosts) {
+    appendRows(improvements, host.recommendations || [], "improve/" + host.name, `${host.name} recommendations`, item => {
+      const job = byKey.get(host.name + "/" + item.unit);
+      return row(job ? jobButton(job) : el("strong", item.unit || host.name),
+        [host.name, item.message, `${item.sample} runs`].join(" · "), readable(item.kind));
+    });
+    const trials = [...Object.values(host.trials?.current || {}), ...(host.trials?.recent || []).slice().reverse()];
+    appendRows(improvements, trials, "trials/" + host.name, `${host.name} policy trials`, trial => {
+      const job = byKey.get(host.name + "/" + trial.unit);
+      const change = Object.entries(trial.patch || {}).map(([key, value]) => `${readable(key)} ${JSON.stringify(value)}`).join(", ");
+      return row(job ? jobButton(job) : el("strong", trial.unit),
+        [host.name, change, trial.outcome || trial.reason].filter(Boolean).join(" · "), `Trial ${readable(trial.status)}`);
+    });
+  }
+  if (!hosts.some(h => h.recommendations?.length || h.trials?.recent?.length || Object.keys(h.trials?.current || {}).length)) {
+    improvements.append(empty("No recommendations from the recorded runs."));
+  }
   const records = jobs.filter(job => job.queue.last_run);
   const timings = panel("Last measured runs");
   appendRows(timings, records, "measurements", "runs", job => {
@@ -396,7 +414,7 @@ function intelligence(hosts, jobs) {
     return row(jobButton(job), detail, stamp(run.finished_at * 1000));
   });
   if (!records.length) timings.append(empty("No completed runs measured yet."));
-  return group("split", group("stack", reliability(jobs), incidents, timings), shadows);
+  return group("split", group("stack", reliability(jobs), improvements, incidents, timings), shadows);
 }
 
 function agents(hosts, jobs) {

@@ -4,7 +4,7 @@ import re
 import socket
 import time
 
-from . import planning, queue, systemd, telemetry
+from . import advise, capacity, planning, queue, systemd, telemetry, trials
 
 
 TIMER_PROPERTIES = ("Id", "Description", "Unit", "ActiveState", "UnitFileState",
@@ -52,6 +52,9 @@ def description(row):
 
 def collect(directory, config, now=None, *, include_journal=True):
     now = int(time.time()) if now is None else now
+    ceiling = config["max_parallel"]
+    config = trials.overlay(directory, config)
+    config["max_parallel"] = capacity.current(directory, config)
     snapshot = queue.report(directory, config, now)
     schedule = systemd.timers()
     names = identifiers(systemd.systemctl("list-unit-files", "--type=timer", "--no-legend", "--plain"))
@@ -97,7 +100,14 @@ def collect(directory, config, now=None, *, include_journal=True):
         })
     apply_predictions(config, jobs, snapshot, schedule, now)
     data = {"decision_log": 1, "host": socket.gethostname(), "checked_at": now, "resources": snapshot["resources"],
-            "jobs": jobs, "max_parallel": config["max_parallel"]}
+            "jobs": jobs, "max_parallel": config["max_parallel"], "max_parallel_ceiling": ceiling}
+    saved = trials.read(directory)
+    data["trials"] = {"current": saved.get("current", {}), "recent": saved.get("history", [])[-10:]}
+    calendar = {unit for unit, rows in timers.items()
+                if any(c["kind"] == "OnCalendar" for t in rows for c in t["cadence"])}
+    data["recommendations"] = advise.recommend(config, snapshot["jobs"], calendar_units=calendar,
+                                               saved_capacity=capacity.read(directory),
+                                               current_trials=saved.get("current"))
     if include_journal:
         data.update(telemetry.collect(jobs, now))
         data["clean_restarts"] = telemetry.clean_restarts(jobs, now)

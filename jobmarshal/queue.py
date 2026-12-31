@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import logbook, outcomes, planning, systemd
+from . import capacity, evidence, logbook, outcomes, planning, systemd
 
 
 UNIT = re.compile(r"[a-zA-Z0-9_.@:-]+\.(?:service|scope|timer)")
@@ -43,7 +43,7 @@ def absolute_path(value):
 def policy(settings):
     if (
         settings.keys() - {"jobs", "watch_units", "watch_locks", "age_seconds",
-                           "max_parallel", "reserve_mib", "shadow_jobs", "shadow_prefix"}
+                           "max_parallel", "reserve_mib", "shadow_jobs", "shadow_prefix", "adaptive_parallel"}
         or not integer(settings.get("max_parallel", 1), 1, 64)
         or not integer(settings.get("reserve_mib", 0), 0, 10**9)
         or not isinstance(settings.get("shadow_jobs", {}), dict)
@@ -55,6 +55,7 @@ def policy(settings):
         or not isinstance(settings.get("jobs", {}), dict)
     ):
         raise ValueError("invalid policy settings")
+    capacity.validate(settings.get("adaptive_parallel"), settings.get("max_parallel", 1))
     jobs = {}
     shadows = {}
     if settings.get("shadow_jobs", {}).keys() & settings.get("jobs", {}).keys():
@@ -94,6 +95,7 @@ def policy(settings):
     return {
         "jobs": jobs, "shadow_jobs": shadows, "shadow_prefix": settings.get("shadow_prefix", ""),
         "max_parallel": settings.get("max_parallel", 1), "reserve_mib": settings.get("reserve_mib", 0),
+        "adaptive_parallel": settings.get("adaptive_parallel"),
         "watch_units": settings.get("watch_units", []),
         "watch_locks": settings.get("watch_locks", []),
         "age_seconds": settings.get("age_seconds", 60),
@@ -205,7 +207,7 @@ def count(row, key, amount=1):
 def new_request(row, now):
     kept = ("log_id", "log_cleanup", "logged_through", "log_error", "paused", "last_run", "events",
             "successful_durations", "consecutive_failures",
-            "cooldown_until", "recent_peaks", "peak_observed_at", "batch_size", "totals", "daily")
+            "cooldown_until", "recent_peaks", "peak_observed_at", "batch_size", "totals", "daily", "recent_runs")
     request = {"state": "queued", "requested_at": now, "attempts": 0,
                **{key: row[key] for key in kept if key in row}}
     count(request, "requests")
@@ -222,12 +224,15 @@ def request(directory, jobs, unit, now, resolve=False, expected_resolution=None)
         if expected_resolution is not None and (
                 not resolve or not expected_resolution or row.get("resolution_id") != expected_resolution):
             raise ValueError("the uncertain attempt changed; inspect its current receipt")
-        if row and row["state"] not in TERMINAL | {"idle"} and not resolve:
+        superseded = bool(row) and row["state"] == "uncertain" and jobs[unit]["supersede_uncertain"]
+        if row and row["state"] not in TERMINAL | {"idle"} and not resolve and not superseded:
             count(row, "coalesced")
             record(unit, row, now, coalesced=True)
             save(path, state)
             return row
         state[unit] = new_request(row or {}, now)
+        if superseded:
+            count(state[unit], "superseded_uncertain")
         record(unit, state[unit], now)
         save(path, state)
         return state[unit]
@@ -431,7 +436,8 @@ def check_removed(state, jobs, backend, boot_id, now):
 
 def recurrence_due(row, job, boot_id, monotonic_us, now):
     """One due request at most. Only idle and terminal jobs may enter a new cycle."""
-    if row.get("state", "idle") not in TERMINAL | {"idle"}:
+    settled = TERMINAL | ({"uncertain"} if job["supersede_uncertain"] else set())
+    if row.get("state", "idle") not in settled | {"idle"}:
         return False
     if row.get("boot") != boot_id:
         if job["boot_delay_seconds"] is not None:
@@ -440,7 +446,7 @@ def recurrence_due(row, job, boot_id, monotonic_us, now):
             if row.get("first_boot") != boot_id:
                 row.update(first_boot=boot_id, first_seen_us=monotonic_us)
             return monotonic_us - row["first_seen_us"] >= job["first_delay_seconds"] * 1_000_000
-    if row.get("state") not in TERMINAL:
+    if row.get("state") not in settled:
         return False
     if job["after_completion_seconds"]:
         if job["use_exit_clock"] and row.get("boot") == boot_id and row.get("exit_monotonic_us"):
@@ -456,7 +462,11 @@ def recurrence_due(row, job, boot_id, monotonic_us, now):
 
 
 def tick(directory, config, now, backend=systemd):
+    from . import trials
+    installed = config
     with updating(directory, now) as (path, state, now):
+        config = trials.overlay(directory, installed)
+        config["max_parallel"] = capacity.current(directory, installed)
         units, resources = sample(config, backend, observe=False)
         jobs = config["jobs"]
         boot_id = backend.boot()
@@ -467,6 +477,8 @@ def tick(directory, config, now, backend=systemd):
             row = state.get(name, {})
             if recurrence_due(row, job, boot_id, monotonic_us, now):
                 state[name] = new_request(row, now)
+                if row.get("state") == "uncertain":
+                    count(state[name], "superseded_uncertain")
                 record(name, state[name], now)
             if planning.overdue(job, row, now) and "queue_deadline_at" not in row:
                 row["queue_deadline_at"] = row["requested_at"] + job["max_queue_seconds"]
@@ -485,11 +497,20 @@ def tick(directory, config, now, backend=systemd):
             if row["state"] not in RUNNING or unit not in jobs:
                 continue
             reconcile(row, units[unit], jobs[unit], boot_id, now, monotonic_us)
+        for row in state.values():
+            # Covers every way an attempt can end, including a reboot or a removed policy.
+            if row.get("finished_at") == now and row.get("remembered") != row.get("requested_at"):
+                evidence.remember(row)
+                if row["state"] != "retry_wait":
+                    row["remembered"] = row["requested_at"]
         dispatched = []
+        limited = False
         for selected, proposed in admission_order(config, state, units, resources, timers, now):
             job = jobs[selected]
             if proposed["decision"] != "eligible":
                 reason = "; ".join(proposed["reasons"]) or "service active"
+                evidence.note_hold(state[selected], proposed["reasons"])
+                limited |= bool({"parallel limit", "another managed job is active"} & set(proposed["reasons"]))
                 if dispatched and reason == "another managed job is active":
                     reason = f"queued behind {dispatched[0]}"
                 # Preserve the actual failure while a retry is sleeping.
@@ -505,7 +526,8 @@ def tick(directory, config, now, backend=systemd):
                 row.pop(field, None)
             count(row, "attempts")
             if row["attempts"] == 1:
-                count(row, "first_wait_seconds", max(0, now - row["requested_at"]))
+                row["first_wait_seconds"] = max(0, now - row["requested_at"])
+                count(row, "first_wait_seconds", row["first_wait_seconds"])
             outcomes.prepare(row, job, now)
             # Save the intent first. If the launcher dies during its call, the
             # next tick reconciles from systemd before any further dispatch.
@@ -521,7 +543,25 @@ def tick(directory, config, now, backend=systemd):
         for unit, row in state.items():
             record(unit, row, now)
         save(path, state)
+        tune(directory, installed, state, resources, now, limited)
         return state
+
+
+def tune(directory, config, state, resources, now, limited):
+    """Runs under the queue lock once dispatch is durable. Its failure leaves the last safe settings."""
+    from . import trials
+    try:
+        trials.settle(directory, config, state, now)
+        if config["adaptive_parallel"] is not None:
+            saved = capacity.read(directory)
+            killed = any(row.get("finished_at") == now
+                         and row.get("last_run", {}).get("classification") == "oom_kill" for row in state.values())
+            updated = capacity.adjust(config, saved, resources.get("memory_full_avg60"), now,
+                                      limited=limited, memory_failure=killed)
+            if updated != saved:
+                save(directory / f"{capacity.FILE}.json", updated)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
 
 
 def report(directory, config, now, backend=systemd):
