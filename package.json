@@ -1,6 +1,6 @@
 {
   "name": "jobmarshal",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Queue systemd jobs with live resource checks, adaptive scheduling and a private dashboard",
   "license": "MIT",
   "repository": {

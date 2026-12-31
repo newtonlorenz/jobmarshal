@@ -109,15 +109,15 @@ def unique_fields(pairs):
     return obj
 
 
-def read_object(path, stamp):
-    if stamp[-1] > JSON_LIMIT:
+def read_object(path, stamp, *, limit=JSON_LIMIT):
+    if stamp[-1] > limit:
         raise ReceiptError("receipt is too large")
     # Refuse symlinks and avoid blocking on a FIFO swapped in after lstat.
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or signature(info) != stamp:
             raise ReceiptError("receipt changed during verification")
-        raw = stream.read(JSON_LIMIT + 1)
+        raw = stream.read(limit + 1)
         if len(raw) != stamp[-1] or signature(os.fstat(stream.fileno())) != stamp:
             raise ReceiptError("receipt changed during verification")
     obj = json.loads(raw, object_pairs_hook=unique_fields)

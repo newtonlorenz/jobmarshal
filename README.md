@@ -15,16 +15,16 @@ existing service under its configured account and resource limits.
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.10.0).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.11.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.10.0
-curl -fLO "$base/jobmarshal-0.10.0.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.11.0
+curl -fLO "$base/jobmarshal-0.11.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.10.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.10.0.tgz
+grep '  jobmarshal-0.11.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.11.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -271,10 +271,12 @@ starts, stops or retries a service.
 
 A running service may still serve stale data. Supply a trusted local snapshot
 from the same host's application monitor. The operator reads the file locally,
-including when `--host` is set. Keep one private file per host. For example:
+including when `--host` is set. Keep one private file per host. Set `host` at the source
+to the exact hostname reported by `inventory`, which may differ from the SSH
+alias. Missing or mismatched host identity returns exit 2. For example:
 
 ```json
-{"checked_at":"2026-01-01T10:00:00Z","findings":[{"key":"catalogue","state":"alert"}]}
+{"host":"worker01","checked_at":"2026-01-01T10:00:00Z","findings":[{"key":"catalogue","state":"alert"}]}
 ```
 
 ```sh

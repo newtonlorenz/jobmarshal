@@ -1,7 +1,6 @@
 """Read-only decisions for an operator's monitoring hook."""
 
 from datetime import datetime
-import json
 import re
 
 from . import outcomes, queue, systemd, telemetry
@@ -24,18 +23,14 @@ def check_health(advice, path, required, max_age, units):
     report = {}
     reason = "unavailable"
     try:
-        if not path.is_file():
-            raise ValueError("expected a regular file")
-        with path.open("rb") as stream:
-            raw = stream.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
-            raise ValueError("oversized health report")
-        data = json.loads(raw)
+        data = outcomes.read_object(path, outcomes.signature(path.lstat()), limit=1024 * 1024)
         checked = datetime.fromisoformat(data["checked_at"].replace("Z", "+00:00"))
         if checked.tzinfo is None or not isinstance(data["findings"], list):
             raise ValueError("invalid health report")
         age = advice["checked_at"] - checked.timestamp()
-        if 0 <= age <= max_age:
+        if not data.get("host") or data["host"] != advice["host"]:
+            reason = "wrong_host"
+        elif 0 <= age <= max_age:
             for finding in data["findings"]:
                 key = finding["key"]
                 state = finding.get("state")

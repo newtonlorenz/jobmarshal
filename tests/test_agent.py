@@ -105,11 +105,23 @@ class AgentCheck(unittest.TestCase):
                 return status, json.loads(output.getvalue())
 
             item = {"key": "output", "state": "ok", "message": "sensitive"}
-            report = {"checked_at": "1970-01-01T00:32:20Z",
+            report = {"host": "worker", "checked_at": "1970-01-01T00:32:20Z",
                       "findings": [item, {"key": "sensitive", "state": "alert"}]}
             self.assertEqual(run()[0], 2)
             path.write_text(json.dumps(report))
             self.assertEqual(run()[0], 0)
+            target = path.with_suffix(".source")
+            path.rename(target)
+            path.symlink_to(target)
+            self.assertEqual(run()[0], 2)
+            path.unlink()
+            target.rename(path)
+            for host in (None, "sensitive"):
+                path.write_text(json.dumps({**report, "host": host}))
+                code, data = run()
+                self.assertEqual((code, data["health"][0]["state"]), (2, "wrong_host"))
+            path.write_text(json.dumps(report).replace('"state": "ok"', '"state": "alert", "state": "ok"'))
+            self.assertEqual(run()[0], 2)
             item["state"] = "alert"
             path.write_text(json.dumps(report))
             code, data = run()
