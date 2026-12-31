@@ -67,6 +67,9 @@ def main():
     agent.add_argument("--expect", action="append", default=[], metavar="SCHEDULED_SERVICE")
     agent.add_argument("--watch", action="append", default=[], metavar="DAEMON.service")
     agent.add_argument("--history", type=Path, metavar="DIR", help="track rolling success on this operator machine")
+    agent.add_argument("--health-report", type=Path, help="local JSON output from an external monitor")
+    agent.add_argument("--require-health", action="append", default=[], metavar="UNIT/CHECK")
+    agent.add_argument("--health-max-age", type=int, metavar="SECONDS", help="maximum report age (default 900)")
     agent.add_argument("--max-wait", type=int, default=3600, metavar="SECONDS")
     ci = commands.add_parser("github", help="read recent workflow runs with the operator's GitHub CLI")
     ci.add_argument("repository")
@@ -93,7 +96,7 @@ def main():
         if hasattr(args, "coordination_handler"):
             return args.coordination_handler(args)
         if args.command == "agent-check":
-            from .agent import assess
+            from .agent import assess, check_health
             from .remote import HOST_ALIAS, ssh
 
             if args.host is not None:
@@ -104,6 +107,11 @@ def main():
                 config = queue.policy(json.loads(args.config.read_text()))
                 snapshot = inventory.collect(args.state_dir, config, now)
             advice = assess(snapshot, args.expect, args.max_wait, legacy=args.legacy_host)
+            unknown = False
+            if args.health_report or args.require_health or args.health_max_age is not None:
+                unknown = check_health(advice, args.health_report, args.require_health,
+                                       900 if args.health_max_age is None else args.health_max_age,
+                                       {job["unit"] for job in snapshot["jobs"]})
             if args.watch:
                 from .telemetry import watch
                 if not args.history or not queue.unit_list(args.watch) or not all(
@@ -132,7 +140,7 @@ def main():
                     if report.get("error"):
                         advice["issues"].append({"unit": unit, "problem": "decision_history_unavailable"})
             print(json.dumps(advice, indent=2, sort_keys=True))
-            return 1 if advice["issues"] else 0
+            return 2 if unknown else 1 if advice["issues"] else 0
         if args.command == "dashboard":
             from .dashboard import serve
             serve(args, github)

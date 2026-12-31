@@ -1,7 +1,62 @@
 """Read-only decisions for an operator's monitoring hook."""
 
+from datetime import datetime
+import json
+import re
+
 from . import outcomes, queue, systemd, telemetry
 from .inventory import TIMER_REQUEST
+
+
+def check_health(advice, path, required, max_age, units):
+    """Attach selected external checks without importing free text or changing queue outcomes."""
+    if not path or not required or not 1 <= max_age <= 86400:
+        raise ValueError("supply a health report, required checks and a valid age")
+    checks = []
+    for spec in required:
+        unit, _, key = spec.partition("/")
+        if (not queue.unit_list([unit]) or not unit.endswith(".service")
+                or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", key)):
+            raise ValueError("invalid health check")
+        if (unit, key) not in checks:
+            checks.append((unit, key))
+
+    report = {}
+    reason = "unavailable"
+    try:
+        if not path.is_file():
+            raise ValueError("expected a regular file")
+        with path.open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ValueError("oversized health report")
+        data = json.loads(raw)
+        checked = datetime.fromisoformat(data["checked_at"].replace("Z", "+00:00"))
+        if checked.tzinfo is None or not isinstance(data["findings"], list):
+            raise ValueError("invalid health report")
+        age = advice["checked_at"] - checked.timestamp()
+        if 0 <= age <= max_age:
+            for finding in data["findings"]:
+                key = finding["key"]
+                state = finding.get("state")
+                report[key] = state if key not in report and state in ("ok", "alert") else "unknown"
+            reason = "missing"
+        else:
+            reason = "future" if age < 0 else "stale"
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+        report.clear()
+
+    advice["health"] = []
+    unknown = False
+    for unit, key in checks:
+        state = report.get(key, reason) if unit in units else "missing_unit"
+        row = {"unit": unit, "key": key, "state": state}
+        advice["health"].append(row)
+        if state != "ok":
+            unknown |= state != "alert"
+            advice["issues"].append({**row, "problem": "output_alert" if state == "alert" else "output_unknown",
+                                     "guidance": "Inspect the source check and output before intervening."})
+    return unknown
 
 
 def action(row, now, max_wait):

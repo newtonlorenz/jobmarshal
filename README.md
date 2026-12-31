@@ -267,6 +267,29 @@ The action can change as a wait grows without a new queue event. Track timer
 and configuration issues separately by host, unit and problem. The check never
 starts, stops or retries a service.
 
+### Check application output
+
+A running service may still serve stale data. Supply a trusted local snapshot
+from the same host's application monitor. The operator reads the file locally,
+including when `--host` is set. Keep one private file per host. For example:
+
+```json
+{"checked_at":"2026-01-01T10:00:00Z","findings":[{"key":"catalogue","state":"alert"}]}
+```
+
+```sh
+jobmarshal agent-check --host build-worker --health-report ./monitor.json \
+  --require-health reader.service/catalogue --health-max-age 900
+```
+
+Repeat `--require-health` to associate checks with services in inventory.
+Only selected keys and states appear in the report. An `alert` adds an issue
+(exit 1). Missing, duplicate or unrecognised states, an unreadable report,
+a future timestamp or expired evidence return exit 2, preserving other
+findings. Use a timezone-aware ISO timestamp and a regular JSON file up to
+1 MiB. Maximum age is 1–86,400 seconds, default 900. These checks do not
+credit a scheduled run, authorise a retry or alter admission.
+
 ### Measuring improvements
 
 Run this check regularly from one operator account. Keep the directory private.

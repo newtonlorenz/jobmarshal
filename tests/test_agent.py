@@ -83,6 +83,59 @@ class AgentCheck(unittest.TestCase):
         result = assess(self.snapshot, [self.unit], 600, legacy=True)
         self.assertIn("bypasses_queue", {issue["problem"] for issue in result["issues"]})
 
+    def test_external_output_checks_keep_only_selected_states(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from unittest.mock import patch
+        from jobmarshal.__main__ import main
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "monitor.json"
+            args = ["jobmarshal", "agent-check", "--host", "worker", "--health-report", str(path),
+                    "--require-health", self.unit + "/output", "--health-max-age", "60"]
+
+            def run():
+                output = io.StringIO()
+                with patch("sys.argv", args), patch("jobmarshal.remote.ssh", return_value=self.snapshot), \
+                        redirect_stdout(output):
+                    status = main()
+                self.assertNotIn("sensitive", output.getvalue())
+                return status, json.loads(output.getvalue())
+
+            item = {"key": "output", "state": "ok", "message": "sensitive"}
+            report = {"checked_at": "1970-01-01T00:32:20Z",
+                      "findings": [item, {"key": "sensitive", "state": "alert"}]}
+            self.assertEqual(run()[0], 2)
+            path.write_text(json.dumps(report))
+            self.assertEqual(run()[0], 0)
+            item["state"] = "alert"
+            path.write_text(json.dumps(report))
+            code, data = run()
+            self.assertEqual((code, data["issues"][0]["problem"]), (1, "output_alert"))
+            self.assertEqual(data["decisions"], self.check()["decisions"])
+            for change, state in [
+                    ({"checked_at": "1970-01-01T00:32:19Z"}, "stale"),
+                    ({"checked_at": "1970-01-01T00:33:21Z"}, "future"),
+                    ({"checked_at": "1970-01-01T00:32:20"}, "unavailable"),
+                    ({"findings": [item, item]}, "unknown"),
+                    ({"findings": []}, "missing"),
+                    ({"findings": [{"key": "output", "state": "sensitive"}]}, "unknown")]:
+                path.write_text(json.dumps({**report, **change}))
+                code, data = run()
+                self.assertEqual((code, data["health"][0]["state"]), (2, state))
+            path.write_text(json.dumps(report))
+            args.extend(["--require-health", "absent.service/output"])
+            code, data = run()
+            self.assertEqual(code, 2)
+            self.assertEqual([row["state"] for row in data["health"]], ["alert", "missing_unit"])
+            self.assertEqual([row["problem"] for row in data["issues"]], ["output_alert", "output_unknown"])
+            del args[-2:]
+            for raw in ("sensitive", json.dumps(report) + " " * 1048576):
+                path.write_text(raw)
+                self.assertEqual(run()[0], 2)
+
     def test_unavailable_input_is_machine_readable_and_distinct(self):
         process = subprocess.run([sys.executable, "-m", "jobmarshal", "agent-check", "--host=-bad"],
                                  capture_output=True, text=True)
