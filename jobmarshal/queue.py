@@ -503,9 +503,9 @@ def tick(directory, config, now, backend=systemd):
         for unit, row in state.items():
             if row["state"] not in RUNNING or unit not in jobs:
                 continue
-            if row["boot"] != boot_id and jobs[unit]["supersede_uncertain"] and "repeat_requested_at" in row:
-                repeats.append(unit)
             reconcile(row, units[unit], jobs[unit], boot_id, now, monotonic_us)
+            if evidence.interrupted(row) and jobs[unit]["supersede_uncertain"] and "repeat_requested_at" in row:
+                repeats.append(unit)
         for row in state.values():
             # Covers every way an attempt can end, including a reboot or a removed policy.
             if row.get("finished_at") == now and row.get("remembered") != row.get("requested_at"):
@@ -513,9 +513,10 @@ def tick(directory, config, now, backend=systemd):
                 if row["state"] != "retry_wait":
                     row["remembered"] = row["requested_at"]
         for unit in repeats:
-            # The reboot ended the attempt this request was joined to. Without it a daily job would lose a day.
+            # A later request joined an attempt that left no record. Without this a daily job would lose a day.
+            # It starts waiting now: its original time could already be past the queue deadline.
             record(unit, state[unit], now)
-            state[unit] = new_request(state[unit], state[unit]["repeat_requested_at"])
+            state[unit] = new_request(state[unit], now)
             evidence.track_policy(state[unit], config["identities"][unit])
             count(state[unit], "superseded_uncertain")
             record(unit, state[unit], now)
@@ -570,7 +571,7 @@ def tune(directory, config, state, resources, now, limited):
                  lambda: adapt(directory, config, state, now, resources, limited)):
         try:
             step()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
             continue
 
 

@@ -82,5 +82,5 @@ later request then waits for a person. For a job that is safe to repeat, set
 `"supersede_uncertain": true`. The uncertain attempt stays in the history and
 the next scheduled request runs normally. It never starts while the service is
 still active, and it does not add an early retry. A request that joined an
-attempt lost in a reboot runs once after it. It is rejected with
+attempt which left no record, as after a reboot, runs once after it. It is rejected with
 `replay_safe: false`. Count `superseded_uncertain` in the daily totals.

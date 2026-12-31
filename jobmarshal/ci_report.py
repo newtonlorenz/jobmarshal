@@ -68,9 +68,9 @@ def advise(groups, repeated, unstable):
         if group["busy_seconds"] and group["discarded_seconds"] * 5 >= group["busy_seconds"]:
             advice.append({"kind": "discarded_work", "runner": group["runner"],
                            "message": "At least a fifth of runner time went to cancelled jobs. Batch pushes or start later."})
-    advice.extend({"kind": "unstable_job", "job": row["job"],
+    advice.extend({"kind": "unstable_job", "workflow": row["workflow"], "job": row["job"],
                    "message": "Passed and failed on the same commit. Isolate the test before retrying it."} for row in unstable)
-    advice.extend({"kind": "recurring_failure", "job": row["job"], "step": row["step"],
+    advice.extend({"kind": "recurring_failure", "workflow": row["workflow"], "job": row["job"], "step": row["step"],
                    "message": "The same step fails in several commits. Fix the shared cause once."}
                   for row in repeated if row["commits"] > 1)
     return advice

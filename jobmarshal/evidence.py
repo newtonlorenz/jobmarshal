@@ -8,9 +8,17 @@ LIMIT = 60
 def load(path):
     """Read an optional tuning record. Any damage means no record, so it can never stop dispatch."""
     try:
-        return json.loads(path.read_text())
+        data = json.loads(path.read_text())
+        # Whatever is accepted here is written back and printed later. Infinity or extreme nesting would fail there.
+        json.dumps(data, allow_nan=False, indent=2)
+        return data
     except (OSError, ValueError, RecursionError):
         return None
+
+
+def bounded(value):
+    """Measurements and times. A huge integer is valid JSON but breaks arithmetic."""
+    return type(value) in (int, float) and abs(value) < 10**15
 
 
 def track_policy(row, identity):
@@ -18,6 +26,11 @@ def track_policy(row, identity):
     seen = row.setdefault("policies", [])
     if not seen or seen[-1] != identity:
         row["policies"] = [*seen, identity][-4:]
+
+
+def interrupted(row):
+    """The attempt ended without any record of its own run, as after a reboot or an unconfirmed start."""
+    return row["state"] == "uncertain" and row.get("last_run", {}).get("finished_at") != row["finished_at"]
 
 
 def memory_kill(run):

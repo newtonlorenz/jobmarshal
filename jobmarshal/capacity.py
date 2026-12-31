@@ -19,10 +19,10 @@ def validate(settings, ceiling):
 
 def read(directory):
     saved = evidence.load(directory / f"{FILE}.json")
-    if not isinstance(saved, dict) or type(saved.get("limit")) is not int:
+    if not isinstance(saved, dict) or type(saved.get("limit")) is not int or not evidence.bounded(saved["limit"]):
         return {}
     changed, changes = saved.get("changed_at"), saved.get("changes")
-    return {"limit": saved["limit"], "changed_at": changed if type(changed) is int else 0,
+    return {"limit": saved["limit"], "changed_at": changed if type(changed) is int and evidence.bounded(changed) else 0,
             "changes": [c for c in changes if isinstance(c, dict) and type(c.get("at")) is int
                         and type(c.get("from")) is int and type(c.get("to")) is int]
             if isinstance(changes, list) else []}
@@ -49,6 +49,8 @@ def adjust(config, saved, pressure, now, *, limited, memory_failure=False):
     # A clock that stepped backwards must not postpone relief.
     since = now - saved.get("changed_at", 0)
     since = since if since >= 0 else GROW_AFTER
+    # Two checks within one second see the same finished run.
+    memory_failure = memory_failure and since > 0
     threshold = settings["max_memory_full_avg60"]
     proposed, reason = limit, None
     if memory_failure or (pressure is not None and pressure > threshold):

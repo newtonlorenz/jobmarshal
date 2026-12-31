@@ -20,8 +20,8 @@ TIMINGS = ("mean_wait_seconds", "p95_wait_seconds", "mean_duration_seconds")
 
 
 def measured(summary):
-    return (isinstance(summary, dict) and all(type(summary.get(key)) is int for key in COUNTS)
-            and all(summary.get(key) is None or type(summary[key]) in (int, float) for key in TIMINGS))
+    return (isinstance(summary, dict) and all(type(summary.get(key)) is int and evidence.bounded(summary[key]) for key in COUNTS)
+            and all(summary.get(key) is None or evidence.bounded(summary[key]) for key in TIMINGS))
 
 
 def well_formed(trial):
@@ -29,7 +29,8 @@ def well_formed(trial):
     return (isinstance(trial, dict) and trial.get("status") in LIVE and isinstance(trial.get("id"), str)
             and isinstance(trial.get("patch"), dict) and isinstance(trial.get("previous"), dict)
             and trial["patch"].keys() == trial["previous"].keys() and not trial["patch"].keys() - TUNABLE
-            and all(type(trial.get(key)) is int for key in ("started_at", "expires_at", "min_runs"))
+            and all(type(trial.get(key)) is int and evidence.bounded(trial[key])
+                    for key in ("started_at", "expires_at", "min_runs"))
             and measured(trial.get("baseline")) and (trial["status"] == "active" or measured(trial.get("result"))))
 
 
@@ -169,7 +170,11 @@ def settle(directory, config, state, now):
         return
     before = json.dumps(data, sort_keys=True)
     for unit in list(data["current"]):
-        settle_one(data, unit, config, state, now)
+        try:
+            settle_one(data, unit, config, state, now)
+        except (ArithmeticError, ValueError, KeyError, TypeError, AttributeError):
+            # Returning to the installed policy is the safe answer to a trial that cannot be judged.
+            data["current"].pop(unit, None)
     if json.dumps(data, sort_keys=True) != before:
         queue.save(directory / f"{FILE}.json", data)
 

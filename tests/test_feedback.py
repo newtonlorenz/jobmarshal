@@ -82,6 +82,25 @@ class Recovery(Case):
                 self.tick(config, 215)
                 self.assertEqual(len(self.host.starts), starts)
 
+    def test_a_recovered_request_is_not_already_past_its_queue_deadline(self):
+        config = self.policy(supersede_uncertain=True, late_policy="hold", max_queue_seconds=600)
+        self.request(config, 100)
+        self.tick(config, 101)
+        self.request(config, 150)
+        self.host.boot_id = "boot-b"
+        self.host.data[BACKUP].update(ActiveState="inactive", ExecMainStartTimestampMonotonic="0")
+        self.assertEqual(self.tick(config, 2000)[BACKUP]["state"], "starting")
+        self.assertEqual(len(self.host.starts), 2)
+
+    def test_a_request_joined_to_an_unconfirmed_start_still_runs_once(self):
+        config = self.policy(supersede_uncertain=True)
+        self.request(config, 100)
+        self.tick(config, 101)
+        self.host.data[BACKUP].update(ActiveState="inactive", ExecMainStartTimestampMonotonic="0")
+        self.request(config, 120)
+        self.tick(config, 170)
+        self.assertEqual(len(self.host.starts), 2)
+
     def test_an_operator_resolution_is_not_counted_as_automatic(self):
         config = self.policy(supersede_uncertain=True)
         self.interrupted(config)
@@ -190,6 +209,8 @@ class Adaptive(Case):
         row = {"finished_at": 1000, "last_run": {"finished_at": 1000, "result": "oom-kill",
                                                  "classification": "ambiguous_effect"}}
         (self.directory / "capacity.json").write_text('{"limit": 8}')
+        queue.tune(self.directory, config, {BACKUP: row}, {"memory_full_avg60": 0}, 1000, False)
+        self.assertEqual(capacity.read(self.directory)["limit"], 4)
         queue.tune(self.directory, config, {BACKUP: row}, {"memory_full_avg60": 0}, 1000, False)
         self.assertEqual(capacity.read(self.directory)["limit"], 4)
         # The next request is lost to a reboot. Its end is new, but the memory kill is not.
@@ -339,6 +360,18 @@ class Trials(Case):
         self.assertEqual(capacity.read(self.directory)["limit"], 4)
         advise.recommend(self.config, state, saved_capacity=capacity.read(self.directory),
                          current_trials=trials.read(self.directory)["current"])
+
+    def test_numbers_that_cannot_be_saved_or_compared_mean_no_trial(self):
+        self.begin()
+        good = json.loads((self.directory / "trials.json").read_text())
+        for value in ("NaN", "1e999", "1" + "0" * 400, "[" * 3000 + "]" * 3000):
+            with self.subTest(value=value[:20]):
+                text = json.dumps(good).replace('"p95_wait_seconds": 60', f'"p95_wait_seconds": {value}')
+                self.assertIn(value, text)
+                (self.directory / "trials.json").write_text(text)
+                self.assertEqual(self.live(), 50)
+                json.dumps(trials.read(self.directory), allow_nan=False, indent=2)
+                self.finish([])
 
     def test_recovery_from_a_bad_trial_is_not_an_improvement(self):
         self.begin()
