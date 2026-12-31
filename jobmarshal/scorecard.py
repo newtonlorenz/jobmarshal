@@ -8,6 +8,10 @@ from pathlib import Path
 from . import queue
 
 
+def mean(values):
+    return math.fsum(values) / len(values) if values else None
+
+
 def percentile(values, percentage):
     """Nearest rank, including small samples. No observations means unknown."""
     if not values:
@@ -133,11 +137,12 @@ def summarise(report):
         "first_attempt_verified": sum(r["status"] == "verified" and r["attempts"] == 1 for r in runs),
         "late": sum(r["late"] for r in runs),
         "retries": sum(max(0, r["attempts"] - 1) for r in runs),
-        "wait_samples": len(waits),
+        "wait_samples": len(waits), "wait_mean_seconds": mean(waits),
         "wait_p50_seconds": percentile(waits, 50), "wait_p95_seconds": percentile(waits, 95),
         "exit_samples": len(exits),
-        "exit_mean_seconds": math.fsum(exits) / len(exits) if exits else None,
+        "exit_mean_seconds": mean(exits),
         "exit_p95_seconds": percentile(exits, 95),
+        "completion_samples": len(completion), "completion_mean_seconds": mean(completion),
         "completion_p95_seconds": percentile(completion, 95),
         "cost_usd": spend, "usd_per_verified": spend / verified if verified and spend is not None else None,
         "max_memory_full_avg60": max(pressure, default=None), "gaps": gaps,
@@ -177,8 +182,10 @@ def compare(before, after):
         for field in ("missing", "cancelled", "deferred", "coalesced", "failed"):
             if b["counts"].get(field, 0) > a["counts"].get(field, 0):
                 regressions.append(field)
-        for field in ("late", "retries", "wait_p50_seconds", "wait_p95_seconds", "completion_p95_seconds",
-                      "exit_mean_seconds", "exit_p95_seconds", "cost_usd", "usd_per_verified", "usd_per_committed", "max_memory_full_avg60"):
+        for field in ("late", "retries", "wait_mean_seconds", "wait_p50_seconds", "wait_p95_seconds",
+                      "completion_mean_seconds", "completion_p95_seconds", "exit_mean_seconds",
+                      "exit_p95_seconds", "cost_usd", "usd_per_verified", "usd_per_committed",
+                      "max_memory_full_avg60"):
             if a[field] is not None and b[field] is not None and b[field] > a[field]:
                 regressions.append(field)
         if a["gaps"] or b["gaps"]:

@@ -46,8 +46,9 @@ and timing results but cannot establish improvement without these guardrails.
   treating those differences as real changes.
 - Less committed work, fewer productive slots, a lower verified rate or
   first-attempt count, more failed, missed, late,
-  cancelled, deferred or coalesced work, more retries, slower p50 or p95
-  wait, slower p95 completion, higher spend, unit cost or peak pressure
+  cancelled, deferred or coalesced work, more retries, higher mean or p95
+  queue wait, service exit delay or completion delay, higher median queue
+  wait, higher spend, unit cost or peak pressure
   yields `regression` on complete windows. There is no tolerance for an
   increase. Review the underlying cases before any rollback.
 - `observed_gain` requires both a higher verified rate and more productive

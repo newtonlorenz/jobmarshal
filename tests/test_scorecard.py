@@ -93,6 +93,18 @@ class Scorecard(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.comparison()
 
+    def test_average_delay_increase_hidden_by_percentiles_blocks_gain(self):
+        self.after["slots"][0]["first_wait_seconds"] = 2
+        row = self.comparison()
+        self.assertEqual(row["verdict"], "regression")
+        self.assertEqual(row["regressions"], ["wait_mean_seconds"])
+        self.assertAlmostEqual(row["after"]["wait_mean_seconds"], 7 / 3)
+        self.after["slots"][0]["first_wait_seconds"] = 1
+        self.before["slots"][0]["completion_delay_seconds"] = 8
+        row = self.comparison()
+        self.assertEqual(row["verdict"], "regression")
+        self.assertEqual(row["regressions"], ["completion_mean_seconds"])
+
     def test_observed_gain_never_overrides_regression(self):
         self.after["slots"][0].update(first_wait_seconds=5, completion_delay_seconds=15,
                                       attempts=2, cost_usd=0.2, memory_full_avg60=8)
