@@ -447,9 +447,12 @@ function stale(name) {
 function controls(job) {
   const box = group("actions");
   if (!data.can_manage || !job.managed) return null;
+  if (data.allowed_units?.length && !data.allowed_units.includes(`${job.host}/${job.unit}`)) return null;
   const actions = job.queue.state === "uncertain" ? [["resolve", "Requeue after inspection"]] : [["request", "Queue run"]];
   actions.push(job.queue.paused ? ["resume", "Resume"] : ["pause", "Pause"]);
   for (const [action, title] of actions) {
+    if (data.allowed_actions && !data.allowed_actions.includes(action)) continue;
+    if (action === "resolve" && !job.queue.resolution_id) continue;
     const node = button(title, () => act(action, job));
     const inFlight = job.state === "running" || ["starting", "running", "queued", "retry_wait"].includes(job.queue.state);
     node.disabled = actionPending || stale(job.host) || (["request", "resolve"].includes(action) && inFlight);
@@ -501,7 +504,7 @@ function detail(job) {
     const entries = (obj, format) => Object.entries(obj || {}).map(([name, value]) => `${name} · ${format(value)}`).join(", ");
     pane.append(el("h3", "Admission rules"), facts([
       ["Lane", p.lane], ["Priority", p.priority],
-      ["Recurrence", p.after_completion_seconds ? `${duration(p.after_completion_seconds)} after completion` : null],
+      ["Recurrence", p.after_completion_seconds ? `${duration(p.after_completion_seconds)} after completion` : p.after_start_seconds ? `${duration(p.after_start_seconds)} after start` : null],
       ["CPU slots", p.cpu_slots || null], ["Max load per CPU", p.max_load_per_cpu],
       ["Memory budget", p.memory_mib ? memory(p.memory_mib) : null],
       ["Batch bounds", p.batch && `${p.batch.min}–${p.batch.max} · target ${duration(p.batch.target_seconds)}`],
@@ -631,7 +634,9 @@ async function act(action, job) {
     const response = await fetch("/api/action", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-JobMarshal-Token": data.token },
-      body: JSON.stringify({ action, host: job.host, unit: job.unit }),
+      body: JSON.stringify({ action, host: job.host, unit: job.unit,
+        resolution_id: action === "resolve" ? job.queue.resolution_id : undefined,
+        reason: action === "resolve" ? "receipt_checked" : "operator" }),
       signal: AbortSignal.timeout(35000),
     });
     const output = await response.json();

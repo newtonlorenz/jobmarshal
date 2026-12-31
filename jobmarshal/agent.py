@@ -69,7 +69,15 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
         for timer in job["timers"]:
             if timer["active"] == "active" and timer["target"] != request_prefix + unit:
                 issues.append({"unit": timer["unit"], "problem": "bypasses_queue"})
-        recurring = (job.get("policy") or {}).get("after_completion_seconds") and row.get("requested_at")
+        policy = job.get("policy") or {}
+        recurring = (policy.get("after_completion_seconds") or policy.get("after_start_seconds")) and (
+            row.get("requested_at") is not None or policy.get("boot_delay_seconds") is not None
+            or policy.get("first_delay_seconds") is not None)
+        deadline = policy.get("max_queue_seconds")
+        if (deadline and row.get("state") == "queued" and not row.get("paused")
+                and (row.get("queue_deadline_at") or now > row["requested_at"] + deadline)):
+            issues.append({"unit": unit, "problem": "queue_deadline_missed",
+                           "at": row["requested_at"] + deadline})
         if unit in expected and not recurring and not any(t["active"] == "active" and t["target"] == request_prefix + unit
                                         for t in job["timers"]):
             issues.append({"unit": unit, "problem": "no_active_request_timer"})

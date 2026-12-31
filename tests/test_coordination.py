@@ -192,6 +192,18 @@ class Capacity(unittest.TestCase):
 
 
 class WorkflowAdvice(unittest.TestCase):
+    def test_runner_timings_are_separate_from_failures_and_cancellations(self):
+        from jobmarshal.ci_report import summarise
+        job = {"runner_name": "east", "name": "tests", "conclusion": "failure",
+               "created_at": "2026-01-01T00:00:00Z", "started_at": "2026-01-01T00:00:04Z",
+               "completed_at": "2026-01-01T00:01:04Z", "steps": [{"name": "unit", "conclusion": "failure"}]}
+        report = summarise([{**job, "run_id": i} for i in (1, 2)] + [{"conclusion": "cancelled"}])
+        group, unknown = report["runners"]
+        self.assertEqual(group["wait"]["p95_seconds"], 4)
+        self.assertEqual(group["execution"]["p95_seconds"], 60)
+        self.assertEqual(unknown["wait"]["samples"], 0)
+        self.assertEqual(report["repeated_steps"][0]["runs"], [1, 2])
+
     def test_same_branch_does_not_supersede_main_or_another_workflow(self):
         def run(number, **kwargs):
             return {"databaseId": number, "headBranch": "feature", "headSha": str(number), "workflowDatabaseId": 4,

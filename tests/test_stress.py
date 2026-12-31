@@ -185,6 +185,12 @@ class Stress(unittest.TestCase):
 
         end = row["events"][-1]["sequence"]
         self.assertGreater(end, 256)
+        from jobmarshal.trail import search
+        timeline = search(self.directory, BACKUP, state="succeeded", limit=3)
+        self.assertTrue(timeline["truncated"])
+        self.assertEqual(timeline["matched"], 72)
+        self.assertEqual(len(timeline["events"]), 3)
+        self.assertFalse(timeline["gap"])
         # A new request between inventory and catch-up belongs to the next observation.
         queue.request(self.directory, config["jobs"], BACKUP, now + 300)
         page = json.loads(subprocess.check_output(

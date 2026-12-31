@@ -15,16 +15,16 @@ existing service under its configured account and resource limits.
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.7.0).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.8.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.7.0
-curl -fLO "$base/jobmarshal-0.7.0.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.8.0
+curl -fLO "$base/jobmarshal-0.8.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.7.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.7.0.tgz
+grep '  jobmarshal-0.8.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.8.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -153,6 +153,26 @@ python3 -m unittest discover -s tests -v
 /tmp/jobmarshal.pyz --config examples/config.json check
 ```
 
+## Investigate a missed job
+
+Start with the retained [decision log](docs/slots.md) on the queue host.
+Use the expected calendar to find requests that never reached the queue.
+Compare [matched windows](docs/scorecard.md) only after checking coverage,
+committed work, cost and pressure. An empty successful run proves no throughput.
+
+```sh
+jobmarshal trail import.service --state failed --limit 20
+jobmarshal slots import.service --expected calendar.json --submissions triggers.json
+jobmarshal scorecard before.json after.json
+jobmarshal agent-check --watch reader.service --history ~/.local/state/jobmarshal
+jobmarshal github OWNER/REPO --workflow tests.yml --limit 100 --runner-details 20
+```
+
+Daemon observations can reveal restarts. Check application progress separately.
+Runner details use extra read-only GitHub requests and report partial coverage.
+See [planning](docs/planning.md) for deadlines, recurrence and upstream lag,
+and [outcomes](docs/outcomes.md) for per-attempt receipts and replay safety.
+
 ## Dashboard
 
 Run JobMarshal on your workstation and open the private loopback URL it prints.
@@ -177,8 +197,14 @@ triggered. JobMarshal reports the managed service's run result separately.
 
 Management is opt-in. The dashboard can queue a managed service, pause future
 starts and resume automatic admission. New timer requests still coalesce
-while paused. An uncertain dispatch can be requeued explicitly after
-inspection. Running jobs finish under systemd. The same controls are available
+while paused. For a restricted session, pass `--manage --allow-action pause
+--allow-unit build-worker/import.service`. Repeat flags to widen that scope.
+Requeueing uncertain work requires explicit `--allow-action resolve`, the
+current attempt identifier and confirmation that the receipt was inspected.
+The latest 1,000 dashboard actions retain local UID, reason and acknowledgement
+under `--audit-dir` (default `~/.local/state/jobmarshal`). Inspect any pending
+or unconfirmed action before repeating it. The UID identifies the process
+owner. Never share a session between operators. Running jobs finish under systemd. The same controls are available
 through `jobmarshal pause UNIT`, `jobmarshal resume UNIT` and the existing
 `request` and `resolve` commands.
 

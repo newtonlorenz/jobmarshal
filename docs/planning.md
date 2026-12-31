@@ -53,14 +53,82 @@ single starter. Use the calendar timer handoff in the README for wall-clock
 schedules. For a service that repeats after completion, disable its direct
 timer, configure `after_completion_seconds` and seed one request. The next
 request becomes due after the dispatcher observes a terminal outcome plus
-that delay. A pause holds admission, and an uncertain result needs inspection.
+that delay. Set `use_exit_clock: true` to measure the delay from the actual
+systemd exit on the same boot. Missing exit evidence or a different boot
+falls back to the observation time. Keep native timers for calendar jitter,
+timezone changes or specific catch-up rules. A pause holds admission, and an uncertain result needs inspection.
 Never redirect a completion-relative timer to a short queue submission unit.
+
+For start-relative work set `after_start_seconds` instead. On the same boot,
+the interval runs from the actual systemd start of the final attempt on the
+monotonic clock. If the run lasts longer than the interval, only one new
+request becomes due on a subsequent tick after reconciliation. Across boots
+or without reliable start evidence the scheduler waits from the observed
+finish, unless an explicit initial delay replaces that fallback.
+
+Either recurrence may be seeded automatically. Set `boot_delay_seconds`
+to count from host boot, or `first_delay_seconds` to count from the first
+dispatcher observation on each boot. Zero means immediately. Omit both to
+require an initial request. The seed survives dispatcher restarts. A new
+boot never replaces queued, running, retrying or uncertain work. Pausing
+blocks dispatch but retains a due request. For example, after disabling
+the direct timer, this policy waits 30 seconds from first observation, then
+repeats at most once per minute from the actual start.
+
+```json
+{"jobs":{"example-index.service":{"first_delay_seconds":30,"after_start_seconds":60,
+                                  "max_queue_seconds":120,"late_policy":"hold"}}}
+```
+
+A positive `max_queue_seconds` measures wall-clock delay from the actual
+request to first dispatch, including paused time. Retries have their own
+backoff. A miss records `queue_deadline_at` and increments the request
+day's `queue_deadline_misses` once. The default `late_policy` of `run`
+keeps ordinary admission checks. With `hold`, the pending request stays
+blocked even across clock corrections and duplicate submissions. Inspect
+the work before changing the policy to `run` to release it. Leave the
+deadline at zero for no limit.
+
 A managed dependency must also be managed. Cycles are rejected. Dependencies
 require the latest request to have succeeded within the configured seconds.
 Freshness uses the service exit clock on the same boot. A late dispatcher
 poll cannot refresh old output. Missing exit evidence holds consumers until
 the next proven success. Cycles involving a protected timer are rejected.
 A dependency is never started implicitly. Use a receipt on its producer.
+
+## Waiting for a result from another host
+
+Set `upstream_receipt` on a consumer to require a specific verified result
+and bound producer lag. Both previews and dispatch read the same local file.
+
+```json
+{"upstream_receipt":{"path":"/srv/mirrors/export.json","producer":"export.service",
+                     "result_id":"release-42","max_age_seconds":900,"max_lag_seconds":60}}
+```
+
+Have a trusted local process verify the producer's output and atomically
+replace the mirror with exactly these fields. Use UTC Unix seconds and keep
+both clocks synchronised.
+
+```json
+{"schema":"jobmarshal/upstream-v1","status":"verified","producer":"export.service",
+ "result_id":"release-42","completed_at":1780000000,"observed_at":1780000030,"lag_seconds":8}
+```
+
+At admission, the result must have completed within `max_age_seconds`.
+JobMarshal adds elapsed time since the pressure sample (`observed_at`)
+to its reported `lag_seconds`. In this example the gate closes 53 seconds
+after sampling unless the mirror is refreshed. An observation before
+completion, future timestamp, missing file, symlink, invalid JSON, file over
+64 KiB or mismatched identity holds the request. IDs match literally and
+may contain ASCII letters, digits and `._@:-` up to 160 characters.
+
+Use a canonical path on local storage with trusted, protected parent
+directories. JobMarshal makes no network calls to obtain or authenticate
+the result. The mirror writer owns that verification and must preserve
+the original completion and observation times. This is a point-in-time
+admission check. It neither reserves remote resources nor consumes an ID.
+Pin a new ID when the consumer needs a different release.
 
 ## Resource limits and feedback
 

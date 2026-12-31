@@ -113,7 +113,7 @@ def _candidate(unit, snapshot, legacy):
         return {"held": ["existing or uncertain request"], "occupied": True}
     if not job["managed"]:
         return {"held": ["unmanaged service"]}
-    if job["policy"].get("after_completion_seconds"):
+    if job["policy"].get("after_completion_seconds") or job["policy"].get("after_start_seconds"):
         return {"held": ["completion would schedule another run"]}
     if row.get("paused") or not systemd.managed(job["systemd"]):
         return {"held": ["paused or incompatible service"]}

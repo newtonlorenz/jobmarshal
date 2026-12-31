@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -80,6 +81,108 @@ class QueueTests(unittest.TestCase):
 
     def tick(self, now):
         return queue.tick(self.directory, self.config, now, self.host)
+
+    def test_waiting_dispatcher_samples_clock_after_lock(self):
+        import fcntl
+        from threading import Event
+
+        waiting = Event()
+        acquire = fcntl.flock
+        def signal(fd, operation):
+            if operation == fcntl.LOCK_EX:
+                waiting.set()
+            return acquire(fd, operation)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with queue.locked(self.directory) as (path, state):
+                with patch("fcntl.flock", side_effect=signal), patch("time.time", return_value=99):
+                    future = pool.submit(self.tick, None)
+                    self.assertTrue(waiting.wait(3))
+                    state[BACKUP] = queue.new_request({}, 100)
+                    queue.record(BACKUP, state[BACKUP], 100)
+                    queue.save(path, state)
+            row = future.result(timeout=3)[BACKUP]
+            self.assertGreaterEqual(row["started_at"], row["requested_at"])
+
+    def mirror(self):
+        path = self.directory.resolve() / "mirror.json"
+        spec = {"path": str(path), "producer": "export.service", "result_id": "release-42",
+                "max_age_seconds": 30, "max_lag_seconds": 10}
+        record = {"schema": "jobmarshal/upstream-v1", "status": "verified",
+                  "producer": "export.service", "result_id": "release-42",
+                  "completed_at": 70, "observed_at": 96, "lag_seconds": 6}
+        self.config = queue.policy({"jobs": {BACKUP: {"upstream_receipt": spec}}})
+        return path, spec, record
+
+    def test_upstream_gate_matches_preview_and_live_dispatch(self):
+        path, _, record = self.mirror()
+        self.request(BACKUP)
+        for override, reason in [
+            ({"schema": 1}, "upstream result not verified"),
+            ({"producer": "other.service"}, "upstream result not verified"),
+            ({"result_id": "release-41"}, "upstream result not verified"),
+            ({"status": "exit_only"}, "upstream result not verified"),
+            ({"unknown": True}, "upstream result not verified"),
+            ({"completed_at": 69}, "stale upstream result"),
+            ({"observed_at": 101}, "invalid upstream observation"),
+            ({"completed_at": 97}, "invalid upstream observation"),
+            ({"lag_seconds": True}, "invalid upstream observation"),
+            ({"lag_seconds": -1}, "invalid upstream observation"),
+            ({"lag_seconds": 7}, "upstream lag exceeds limit"),
+            ({"observed_at": 95}, "upstream lag exceeds limit"),
+        ]:
+            with self.subTest(override=override):
+                path.write_text(json.dumps({**record, **override}))
+                forecast = dict(queue.admission_order(self.config, {}, self.host.data,
+                                self.host.resources([]), {}, 100, simultaneous=True))
+                self.assertEqual(forecast[BACKUP]["reasons"], [reason])
+                self.assertEqual(self.tick(100)[BACKUP]["reason"], reason)
+                self.assertFalse(self.host.starts)
+        path.write_text(json.dumps(record))
+        self.assertEqual(self.tick(100)[BACKUP]["state"], "starting")
+        self.assertEqual(self.host.starts, [BACKUP])
+
+    def test_unsafe_mirror_holds_only_its_consumer(self):
+        path, spec, record = self.mirror()
+        self.request(BACKUP)
+        def held():
+            self.assertEqual(self.tick(100)[BACKUP]["reason"], "upstream receipt unavailable")
+            self.assertFalse(self.host.starts)
+
+        held()
+        raw = json.dumps(record)
+        for content in ("{", raw + " " * 65536, '{"lag_seconds":7,' + raw[1:], "[" * 10000):
+            path.write_text(content)
+            held()
+        path.unlink()
+        os.mkfifo(path)
+        held()
+        path.unlink()
+        real = path.with_name("real")
+        real.mkdir()
+        (real / path.name).write_text(raw)
+        path.symlink_to(real / path.name)
+        held()
+        alias = path.with_name("alias")
+        alias.symlink_to(real, target_is_directory=True)
+        self.config = queue.policy({"jobs": {BACKUP: {"upstream_receipt": {
+            **spec, "path": str(alias / path.name)}}, AUDIT: {}}})
+        held()
+        self.request(AUDIT)
+        self.tick(100)
+        self.assertEqual(self.host.starts, [AUDIT])
+
+    def test_invalid_mirror_policies_rejected(self):
+        _, spec, _ = self.mirror()
+        for override in ({"max_age_seconds": False}, {"max_lag_seconds": -1}, {"path": "relative"},
+                         {"path": "/tmp/*"}, {"path": "/tmp/../mirror"}, {"result_id": ""},
+                         {"producer": "*"}, {"other": 1}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                queue.policy({"jobs": {BACKUP: {"upstream_receipt": {**spec, **override}}}})
+        for key in spec:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                queue.policy({"jobs": {BACKUP: {"upstream_receipt": {
+                    k: v for k, v in spec.items() if k != key}}}})
 
     def test_waits_with_reasons_and_starts_when_host_recovers(self):
         self.request(BACKUP)
@@ -192,7 +295,12 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.request(AUDIT, 170)["state"], "uncertain")
         self.tick(180)
         self.assertEqual(self.host.starts, [AUDIT])
-        queue.request(self.directory, self.config["jobs"], AUDIT, 181, resolve=True)
+        with self.assertRaises(ValueError):
+            queue.request(self.directory, self.config["jobs"], AUDIT, 181, resolve=True,
+                          expected_resolution="wrong-attempt")
+        with queue.locked(self.directory) as (_, rows):
+            token = rows[AUDIT]["resolution_id"]
+        queue.request(self.directory, self.config["jobs"], AUDIT, 181, resolve=True, expected_resolution=token)
         self.tick(190)
         self.assertEqual(self.host.starts, [AUDIT, AUDIT])
 
@@ -315,6 +423,109 @@ class QueueTests(unittest.TestCase):
         queue.set_paused(self.directory, self.config["jobs"], BACKUP, False, 1222)
         self.tick(1223)
         self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_recurrence_can_track_actual_exit_across_late_poll(self):
+        self.config = queue.policy({"jobs": {BACKUP: {"after_completion_seconds": 60, "use_exit_clock": True}}})
+        self.request(BACKUP)
+        self.tick(100)
+        self.host.finish(BACKUP, duration=5)
+        exit_time = int(self.host.data[BACKUP]["ExecMainExitTimestampMonotonic"])
+        self.host.monotonic_us = lambda: exit_time + 40_000_000
+        self.tick(145)
+        self.host.monotonic_us = lambda: exit_time + 59_999_999
+        self.tick(9999)
+        self.assertEqual(self.host.starts, [BACKUP])
+        self.host.monotonic_us = lambda: exit_time + 60_000_000
+        self.tick(165)
+        self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_start_relative_cadence_uses_actual_start_not_late_exit_poll(self):
+        self.config = queue.policy({"jobs": {BACKUP: {"after_start_seconds": 60}}})
+        self.assertEqual(self.tick(100), {})  # A manual seed is required.
+        self.request(BACKUP)
+        self.tick(100)
+        self.host.finish(BACKUP, duration=20)
+        start = int(self.host.data[BACKUP]["ExecMainStartTimestampMonotonic"])
+        self.host.monotonic_us = lambda: start + 40_000_000
+        row = self.tick(150)[BACKUP]
+        self.assertEqual(row["last_run"]["started_at"], 110)
+        self.host.monotonic_us = lambda: start + 59_999_999
+        self.tick(9999)  # A wall-clock jump cannot advance the start interval.
+        self.assertEqual(self.host.starts, [BACKUP])
+        self.host.monotonic_us = lambda: start + 60_000_000
+        self.tick(170)
+        self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_overrun_missed_ticks_and_pause_collapse_to_one_start(self):
+        self.config = queue.policy({"jobs": {BACKUP: {"after_start_seconds": 60, "boot_delay_seconds": 10}}})
+        self.host.monotonic_us = lambda: 9_999_999
+        self.tick(99)
+        self.assertFalse(self.host.starts)
+        self.host.monotonic_us = lambda: 10_000_000
+        self.tick(100)
+        self.host.monotonic_us = lambda: 500_000_000
+        self.assertEqual(self.tick(590)[BACKUP]["state"], "running")
+        self.host.finish(BACKUP, duration=490)
+        self.tick(591)
+        queue.set_paused(self.directory, self.config["jobs"], BACKUP, True, 592)
+        self.assertEqual(self.tick(592)[BACKUP]["state"], "queued")
+        self.assertEqual(self.tick(999)[BACKUP]["requested_at"], 592)
+        self.assertEqual(self.host.starts, [BACKUP])
+        queue.set_paused(self.directory, self.config["jobs"], BACKUP, False, 1000)
+        self.tick(1000)
+        self.host.boot_id = "boot-b"
+        self.host.monotonic_us = lambda: 20_000_000
+        self.assertEqual(self.tick(1020)[BACKUP]["state"], "uncertain")
+        self.tick(2000)
+        self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_first_delay_survives_dispatcher_restart_and_rearms_after_reboot(self):
+        settings = {"jobs": {BACKUP: {"after_completion_seconds": 120, "first_delay_seconds": 10}}}
+        self.config = queue.policy(settings)
+        self.host.monotonic_us = lambda: 300_000_000
+        self.tick(1000)
+        self.config = queue.policy(settings)
+        self.host.monotonic_us = lambda: 310_000_000
+        self.tick(1010)
+        self.host.finish(BACKUP)
+        self.tick(1050)
+        self.tick(1060)
+        self.assertEqual(self.host.starts, [BACKUP])
+        self.host.boot_id = "boot-b"
+        self.host.monotonic_us = lambda: 100_000_000
+        self.tick(2000)
+        self.assertEqual(self.host.starts, [BACKUP])
+        self.host.monotonic_us = lambda: 110_000_000
+        self.tick(2010)
+        self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_late_policy_is_observable_and_does_not_override_other_guards(self):
+        job = {"max_queue_seconds": 10, "late_policy": "hold", "min_available_mib": 512}
+        self.config = queue.policy({"jobs": {BACKUP: job}})
+        self.request(BACKUP)
+        self.host.free = 128
+        self.assertNotIn("queue_deadline_at", self.tick(110)[BACKUP])
+        self.assertIn("queue deadline exceeded", self.tick(111)[BACKUP]["reason"])
+        self.host.free = 1024
+        self.assertEqual(self.tick(109)[BACKUP]["state"], "queued")  # Clock correction cannot clear a hold.
+        self.host.free = 128
+        self.config = queue.policy({"jobs": {BACKUP: {**job, "late_policy": "run"}}})
+        self.tick(112)
+        self.assertFalse(self.host.starts)
+        self.host.free = 1024
+        row = self.tick(120)[BACKUP]
+        self.assertEqual(self.host.starts, [BACKUP])
+        self.assertEqual(row["events"][-1]["queue_deadline_at"], 110)
+        self.assertEqual(next(iter(row["daily"].values()))["queue_deadline_misses"], 1)
+
+    def test_invalid_recurrence_and_deadline_policies(self):
+        for bad in ({"after_start_seconds": True}, {"after_start_seconds": -1},
+                    {"after_start_seconds": 5, "after_completion_seconds": 2},
+                    {"after_start_seconds": 2, "first_delay_seconds": 0, "boot_delay_seconds": 1},
+                    {"first_delay_seconds": 0}, {"late_policy": "hold"},
+                    {"late_policy": "force"}, {"max_queue_seconds": -5}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                queue.policy({"jobs": {BACKUP: bad}})
 
     def test_dependency_requires_fresh_success_and_cycles_are_invalid(self):
         with self.assertRaises(ValueError):

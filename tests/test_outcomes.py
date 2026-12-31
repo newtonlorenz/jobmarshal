@@ -28,7 +28,8 @@ class Outcomes(unittest.TestCase):
         self.row = json.loads(json.dumps(self.row))
 
     def finish(self, result="success", status=0, code="1"):
-        unit = {"ExecMainCode": code, "ExecMainStatus": str(status)}
+        unit = {"ExecMainCode": code, "ExecMainStatus": str(status),
+                "Id": "batch.service", "ExecMainStartTimestampMonotonic": "502"}
         self.row["last_run"] = {"result": result, "exit_status": status, "duration_seconds": 15}
         outcomes.complete(self.row, self.job, unit, 120)
         return self.row["state"]
@@ -38,6 +39,72 @@ class Outcomes(unittest.TestCase):
         path.write_bytes(data)
         os.utime(path, (at, at))
         return path
+
+    def contract(self, **fields):
+        self.row["boot"] = "boot-a"
+        self.start({"path": str(self.root / "output.json"), "contract": "jobmarshal/v1"})
+        obj = {"schema": "jobmarshal/v1", "boot_id": "boot-a", "unit": "batch.service", "started_us": 502}
+        if fields.get("status") != "retry":
+            obj.update(status="complete", selected=5, committed=5, failed=0, input_cursor=99, committed_cursor=99)
+        path = self.root / "output.json"
+        # Separate writes in the same simulated second must still advance mtime.
+        ns = path.stat().st_mtime_ns + 1 if path.exists() else 110 * 10**9
+        path.write_text(json.dumps({**obj, **fields}))
+        os.utime(path, ns=(ns, ns))
+
+    def test_bound_receipt_checks_identity_counts_cursors_and_explicit_empty_work(self):
+        for fields in ({"boot_id": "boot-b"}, {"unit": "another.service"}, {"started_us": 501},
+                       {"started_us": 502.0}, {"schema": "other"}, {"committed": 4}, {"failed": True},
+                       {"status": "partial"}, {"committed_cursor": 98}, {"input_cursor": -1},
+                       {"selected": 0, "committed": 0}, {"status": "no_work", "reason": "empty"},
+                       {"status": "no_work", "selected": 0, "committed": 0, "reason": "   "}):
+            with self.subTest(fields=fields):
+                self.contract(**fields)
+                self.assertEqual(self.finish(), "uncertain")
+                self.assertNotIn("retry_at", self.row)
+        self.contract()
+        self.assertEqual(self.finish(), "succeeded")
+        self.assertEqual(self.row["last_run"]["work_status"], "complete")
+        self.contract(status="no_work", selected=0, committed=0, reason="private no-change reason")
+        self.assertEqual(self.finish(), "succeeded")
+        self.assertEqual(self.row["last_run"]["work_status"], "no_work")
+        from jobmarshal import queue
+        queue.record("batch.service", self.row, 120)
+        self.assertEqual(self.row["events"][-1]["committed"], 0)
+        self.assertNotIn("private no-change reason", json.dumps(self.row))
+
+    def test_retry_hint_requires_fresh_attempt_and_honours_provider_delay(self):
+        self.contract(status="retry", no_effect=True, retry_after_seconds=345)
+        self.assertEqual(self.finish("exit-code", 81), "retry_wait")
+        self.assertEqual(self.row["retry_at"], 465)
+        self.row = {"attempts": 2}
+        self.contract(status="retry", no_effect=True, retry_after_seconds=1)
+        self.assertEqual(self.finish("exit-code", 81), "retry_wait")
+        self.assertEqual(self.row["retry_at"], 180)
+        self.row["attempts"] = 3
+        self.contract(status="retry", no_effect=True, retry_after_seconds=6000)
+        self.assertEqual(self.finish("exit-code", 81), "failed")
+        self.assertEqual(self.row["cooldown_until"], 6120)
+
+    def test_no_retry_with_untrusted_or_contradictory_hint(self):
+        for changes in ({"retry_after_seconds": 86401}, {"retry_after_seconds": False},
+                        {"no_effect": False}, {"started_us": 501}, {"committed": 1}, {"status": "complete"}):
+            self.contract(**{"status": "retry", "no_effect": True, "retry_after_seconds": 5, **changes})
+            self.assertEqual(self.finish("exit-code", 81), "uncertain")
+            self.assertNotIn("retry_at", self.row)
+
+    def test_unsafe_effect_requires_proof_even_after_a_policy_change(self):
+        self.job.update(replay_safe=False, retry_exit_codes=[], deferred_exit_codes=[], max_attempts=1)
+        for override in ({"receipt": None}, {"max_attempts": 2}, {"deferred_exit_codes": [75]},
+                         {"retry_exit_codes": [81]}, {"replay_safe": 1}):
+            with self.assertRaises(ValueError):
+                outcomes.validate({**self.job, "receipt": {"path": "/tmp/x", "contract": "jobmarshal/v1"}, **override})
+        self.contract()
+        self.assertEqual(self.finish("timeout", 1), "uncertain")
+        self.contract()
+        self.job.update(replay_safe=True, retry_exit_codes=[81], max_attempts=3)
+        self.assertEqual(self.finish("exit-code", 81), "uncertain")
+        self.assertNotIn("retry_at", self.row)
 
     def test_newest_glob_must_be_fresh_and_large_enough(self):
         spec = {"path": str(self.root / "archive-*.dump"), "min_bytes": 6}
@@ -193,6 +260,19 @@ class DurableOutcomes(unittest.TestCase):
         self.assertEqual(self.tick(200)["state"], "uncertain")
         self.assertEqual(self.host.starts, [self.unit, self.unit])
         self.assertEqual(queue.feedback(self.root)[-1]["verification"], "unverified")
+
+    def test_unreconciled_effect_suppresses_calendar_and_relative_replay(self):
+        from jobmarshal import queue
+        self.config = queue.policy({"jobs": {self.unit: {
+            "receipt": {"path": str(self.root / "receipt"), "contract": "jobmarshal/v1"},
+            "replay_safe": False, "after_completion_seconds": 60,
+        }}})
+        self.tick(100)
+        self.host.finish(self.unit, status=1, result="exit-code")
+        self.assertEqual(self.tick(101)["state"], "uncertain")
+        queue.request(self.root, self.config["jobs"], self.unit, 200)
+        self.assertEqual(self.tick(201)["state"], "uncertain")
+        self.assertEqual(self.host.starts, [self.unit])
 
     def test_cooldown_survives_pending_request_and_verified_run_clears_it(self):
         from jobmarshal import queue

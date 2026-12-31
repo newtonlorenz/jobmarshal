@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import time
@@ -133,9 +134,11 @@ def locked(directory, name="queue"):
 @contextmanager
 def updating(directory, now):
     with locked(directory) as (path, state):
+        # Time spent waiting for the lock belongs to the previous transaction.
+        now = int(time.time()) if now is None else now
         for unit, row in state.items():
             logbook.archive(directory, unit, row, now)
-        yield path, state
+        yield path, state, now
 
 
 def decisions(directory, unit, after=0, through=None, limit=200):
@@ -146,6 +149,8 @@ def decisions(directory, unit, after=0, through=None, limit=200):
 
 
 def record(unit, row, now):
+    if row["state"] == "uncertain" and "resolution_id" not in row:
+        row["resolution_id"] = secrets.token_hex(16)
     events = row.setdefault("events", [])
     event = {
         "unit": unit,
@@ -158,9 +163,14 @@ def record(unit, row, now):
         "exit_status": row.get("exit_status"),
         "result": row.get("result"),
     }
+    if "queue_deadline_at" in row:
+        event["queue_deadline_at"] = row["queue_deadline_at"]
     if row["state"] in TERMINAL | {"uncertain"} and row.get("last_run", {}).get("finished_at") == row.get("finished_at"):
         event["verification"] = row["last_run"].get("verification")
         event["classification"] = row["last_run"].get("classification")
+        for field in ("committed", "work_status", "completed_at"):
+            if field in row["last_run"]:
+                event[field] = row["last_run"][field]
     if events and all(events[-1].get(key) == value for key, value in event.items()):
         return
     sequence = events[-1]["sequence"] + 1 if events else 1
@@ -194,13 +204,16 @@ def new_request(row, now):
     return request
 
 
-def request(directory, jobs, unit, now, resolve=False):
+def request(directory, jobs, unit, now, resolve=False, expected_resolution=None):
     if unit not in jobs:
         raise ValueError(f"service is not managed: {unit}")
-    with updating(directory, now) as (path, state):
+    with updating(directory, now) as (path, state, now):
         row = state.get(unit)
         if resolve and (not row or row["state"] != "uncertain"):
             raise ValueError(f"service has no uncertain dispatch: {unit}")
+        if expected_resolution is not None and (
+                not resolve or not expected_resolution or row.get("resolution_id") != expected_resolution):
+            raise ValueError("the uncertain attempt changed; inspect its current receipt")
         if row and row["state"] not in TERMINAL | {"idle"} and not resolve:
             count(row, "coalesced")
             save(path, state)
@@ -214,8 +227,7 @@ def request(directory, jobs, unit, now, resolve=False):
 def set_paused(directory, jobs, unit, paused, now=None):
     if unit not in jobs:
         raise ValueError(f"service is not managed: {unit}")
-    now = int(time.time()) if now is None else now
-    with updating(directory, now) as (path, state):
+    with updating(directory, now) as (path, state, now):
         row = state.setdefault(unit, {"state": "idle"})
         if paused:
             row["paused"] = True
@@ -304,8 +316,12 @@ def reconcile(row, unit, job, boot_id, now, monotonic_us):
     # service and dispatcher on the same boot clock, rounding age upwards.
     completed_at = None
     if stamp <= finished <= monotonic_us:
+        row["exit_monotonic_us"] = finished
         completed_at = now - (monotonic_us - finished + 999_999) // 1_000_000
+    if stamp <= monotonic_us:
+        row["start_monotonic_us"] = stamp
     row.update(result=result, exit_status=code, finished_at=now, last_run={
+        "started_at": now - (monotonic_us - stamp) // 1_000_000 if stamp <= monotonic_us else None,
         "completed_at": completed_at,
         "result": result,
         "exit_status": code,
@@ -369,6 +385,7 @@ def admission_order(config, state, units, resources, timers, now, *, simultaneou
             row = state.get(name, {})
             if row.get("state", "idle") in TERMINAL | {"idle"}:
                 state[name] = {**row, "state": "queued", "requested_at": now}
+                state[name].pop("queue_deadline_at", None)
     eligible = []
     for name, job in jobs.items():
         row = state.get(name, {})
@@ -403,16 +420,48 @@ def check_removed(state, jobs, backend, boot_id, now):
     return pending
 
 
+def recurrence_due(row, job, boot_id, monotonic_us, now):
+    """One due request at most. Only idle and terminal jobs may enter a new cycle."""
+    if row.get("state", "idle") not in TERMINAL | {"idle"}:
+        return False
+    if row.get("boot") != boot_id:
+        if job["boot_delay_seconds"] is not None:
+            return monotonic_us >= job["boot_delay_seconds"] * 1_000_000
+        if job["first_delay_seconds"] is not None:
+            if row.get("first_boot") != boot_id:
+                row.update(first_boot=boot_id, first_seen_us=monotonic_us)
+            return monotonic_us - row["first_seen_us"] >= job["first_delay_seconds"] * 1_000_000
+    if row.get("state") not in TERMINAL:
+        return False
+    if job["after_completion_seconds"]:
+        if job["use_exit_clock"] and row.get("boot") == boot_id and row.get("exit_monotonic_us"):
+            return monotonic_us - row["exit_monotonic_us"] >= job["after_completion_seconds"] * 1_000_000
+        return now >= row["finished_at"] + job["after_completion_seconds"]
+    interval = job["after_start_seconds"]
+    if not interval:
+        return False
+    if row.get("boot") == boot_id and "start_monotonic_us" in row:
+        return monotonic_us - row["start_monotonic_us"] >= interval * 1_000_000
+    # Across boots or an older queue format, err on the side of waiting.
+    return now >= row["finished_at"] + interval
+
+
 def tick(directory, config, now, backend=systemd):
-    with updating(directory, now) as (path, state):
+    with updating(directory, now) as (path, state, now):
         units, resources = sample(config, backend, observe=False)
         jobs = config["jobs"]
+        boot_id = backend.boot()
+        monotonic_us = backend.monotonic_us()
         for name, job in jobs.items():
+            if job["first_delay_seconds"] is not None:
+                state.setdefault(name, {"state": "idle"})
             row = state.get(name, {})
-            interval = job["after_completion_seconds"]
-            if interval and row.get("state") in TERMINAL and now >= row["finished_at"] + interval:
+            if recurrence_due(row, job, boot_id, monotonic_us, now):
                 state[name] = new_request(row, now)
                 record(name, state[name], now)
+            if planning.overdue(job, row, now) and "queue_deadline_at" not in row:
+                row["queue_deadline_at"] = row["requested_at"] + job["max_queue_seconds"]
+                count(row, "queue_deadline_misses")
         timers = {}
         if any(job["reserve_before"] and state.get(unit, {}).get("state") in {"queued", "retry_wait"}
                for unit, job in jobs.items()):
@@ -421,8 +470,6 @@ def tick(directory, config, now, backend=systemd):
             except (subprocess.SubprocessError, OSError, ValueError):
                 # Apply the reservation hold only to jobs that depend on the missing sample.
                 pass
-        boot_id = backend.boot()
-        monotonic_us = backend.monotonic_us()
         if check_removed(state, jobs, backend, boot_id, now):
             config = {**config, "draining": True}
         for unit, row in state.items():
@@ -445,7 +492,7 @@ def tick(directory, config, now, backend=systemd):
             row.update(state="starting", reason="dispatching to systemd", started_at=now, boot=boot_id,
                        baseline=int(units[selected].get("ExecMainStartTimestampMonotonic", "0") or "0"),
                        attempts=row["attempts"] + 1)
-            for field in ("retry_at", "finished_at", "result", "exit_status"):
+            for field in ("exit_monotonic_us", "start_monotonic_us", "retry_at", "finished_at", "result", "exit_status"):
                 row.pop(field, None)
             count(row, "attempts")
             if row["attempts"] == 1:

@@ -107,9 +107,17 @@ def timer_issues(job, activity, now):
         # A trigger can coalesce into an existing request, including a retry or uncertain dispatch.
         return
     finished = row.get("finished_at") or 0
-    interval = (job.get("policy") or {}).get("after_completion_seconds")
-    if interval and finished and now - GRACE > finished + interval:
-        yield {"unit": job["unit"], "problem": "overdue_recurrence", "at": finished + interval,
+    policy = job.get("policy") or {}
+    interval = policy.get("after_completion_seconds")
+    base = finished
+    if policy.get("use_exit_clock"):
+        base = (row.get("last_run") or {}).get("completed_at") or finished
+    due = base + interval if interval and base else None
+    if policy.get("after_start_seconds") and finished:
+        started = (row.get("last_run") or {}).get("started_at") or finished
+        due = max(finished, started + policy["after_start_seconds"])
+    if due and now - GRACE > due:
+        yield {"unit": job["unit"], "problem": "overdue_recurrence", "at": due,
                "guidance": "Check dispatcher ticks and recurrence policy before issuing another request."}
     for timer in job.get("timers", []):
         target = timer.get("target")
@@ -170,3 +178,35 @@ def issues(snapshot):
                              "count": stats["failures"], "at": stats["last_failure_at"],
                              "guidance": RESULTS.get(result, RESULTS["other"])})
     return problems
+
+
+def watch(snapshot, units, previous):
+    """Compare process observations. A stable process alone cannot prove workload progress."""
+    now = snapshot["checked_at"]
+    jobs = {job["unit"]: job for job in snapshot["jobs"]}
+    reports = {}
+    for unit in units:
+        row = jobs.get(unit, {}).get("systemd", {})
+        stats = snapshot.get("activity", {}).get(unit, {})
+        start = row.get("ExecMainStartTimestampMonotonic")
+        restarts = row.get("NRestarts")
+        old = previous.get(unit, {})
+        if old.get("checked_at", 0) > now:
+            raise ValueError("out-of-order daemon observation")
+        active = row.get("ActiveState") == "active" and row.get("SubState") == "running"
+        changed = bool(old and (old.get("start") != start or old.get("restarts") != restarts))
+        recent = stats.get("last_failure_at")
+        failed_between = bool(old and recent and recent > old["checked_at"])
+        status = "missing" if not row else "inactive"
+        if active:
+            status = "observing"
+            if changed or failed_between:
+                status = "restarted"
+            elif (old.get("active") and start and start != "0"
+                  and now - old.get("since", now) >= GRACE):
+                status = "stable_process"
+        since = old.get("since", now) if old.get("active") and active and not changed and not failed_between else now
+        reports[unit] = {"checked_at": now, "active": active, "status": status, "since": since,
+                         "start": start, "restarts": restarts, "last_failure_at": recent,
+                         "failure_count": stats.get("failures", 0), "workload_progress": "unverified"}
+    return reports

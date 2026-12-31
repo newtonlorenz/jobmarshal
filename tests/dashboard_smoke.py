@@ -108,7 +108,7 @@ def exercise(chrome, width):
     for action in ("pause", "resume"):
         dialog.locator(f'[data-action="{action}"]').click()
         dialog.locator('[data-action="resume"]' if action == "pause" else '[data-action="pause"]').wait_for()
-        assert calls[-1] == ({"action": action, "host": "worker", "unit": UNIT}, "test-token")
+        assert calls[-1] == ({"action": action, "host": "worker", "unit": UNIT, "reason": "operator"}, "test-token")
     # A slow refresh must not keep an old action alive, even between freshness ticks.
     page.keyboard.press("Escape")
     delay = True

@@ -43,8 +43,67 @@ and fall within this attempt's time window. Symlinks and special files
 cannot supply evidence. File checks use metadata only. For a wildcard,
 limit the directory to 10,000 entries or use a fixed marker path.
 `json_equals` opts into reading a JSON object up to 64 KiB with exact
-top-level string, boolean or integer matches. Receipt contents stay local
-and are never copied to the report.
+top-level string, boolean or integer matches. The raw document stays local. Only the checked status and scheduling
+consequences of a retry hint are exposed for the optional contract.
+
+## Bind a result to the attempt
+
+For a producer you control, use a versioned receipt. For example, a sender
+whose delivery cannot safely be repeated can use this job policy.
+
+```json
+{
+  "replay_safe": false,
+  "receipt": {"path": "/var/lib/sender/result.json", "contract": "jobmarshal/v1"}
+}
+```
+
+The service writes a new JSON object atomically after committing its work.
+Use its exact systemd unit name, read `/proc/sys/kernel/random/boot_id`
+and obtain the main process start in microseconds with
+`systemctl show --value --property=ExecMainStartTimestampMonotonic sender.service`.
+Use a single main process per service invocation. These three values
+identify the attempt without giving the producer queue access.
+
+```json
+{
+  "schema": "jobmarshal/v1",
+  "unit": "sender.service",
+  "boot_id": "example-boot-id",
+  "started_us": 42000000,
+  "status": "complete",
+  "selected": 8,
+  "committed": 8,
+  "failed": 0,
+  "input_cursor": 150,
+  "committed_cursor": 150
+}
+```
+
+Counts and cursors must be non-negative integers. The input cursor is the
+selected high-water mark. The committed cursor must reach that exact mark,
+every selected item must be committed and none may have failed. A batch
+with no items must instead set `status` to `no_work`, give a non-blank
+`reason`, report all counts as zero and include matching cursors.
+Inspect `last_run.work_status` to distinguish verified empty scans.
+A partial result, stale identity or missing proof on exit zero is uncertain.
+The producer remains responsible for transaction integrity, deduplication
+and reconciliation against delivery records.
+
+With `replay_safe: false`, a versioned receipt is mandatory and the policy
+must use one attempt with no retry or deferred codes. A non-zero exit,
+timeout or signal also leaves the request uncertain. Future timer requests
+cannot automatically replay it. Check the provider's records before
+explicitly resolving it. The default retains the existing retry policy.
+
+For replay-safe jobs opting into this contract and retry exit codes,
+a retryable exit requires a fresh receipt with the same four identity
+fields, `"status": "retry"`, `"no_effect": true` and an integer
+`retry_after_seconds` from 1 to 86,400. Omit committed counts and cursors.
+Any `json_equals` checks must pass on both success and retry documents.
+Wait for the longer of exponential backoff and this hint. The hint also
+protects the next request if attempts run out. An invalid or excessive
+hint requires investigation rather than an early retry.
 
 ## Interpreting decisions
 

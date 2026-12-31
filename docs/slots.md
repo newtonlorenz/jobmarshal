@@ -1,0 +1,50 @@
+# Account for scheduled work
+
+Run this read-only check on the queue host. Supply an increasing JSON array
+of expected Unix timestamps in whole UTC seconds, one per scheduled
+opportunity. Expand the actual schedule first, including its timezone,
+clock changes, outage and catch-up rules. Preserve the original calendar
+mark when the scheduler adds jitter.
+
+```sh
+printf '%s\n' '[1800000000,1800000300,1800000600]' > expected.json
+jobmarshal slots export.service --expected expected.json --grace-seconds 30 \
+  --submissions receipts.json
+```
+
+Use independent scheduler evidence for each slot, for example:
+
+```json
+[
+  {"unit":"export.service","slot":1800000000,"status":"submitted","requested_at":1800000012},
+  {"unit":"export.service","slot":1800000300,"status":"coalesced"},
+  {"unit":"export.service","slot":1800000600,"status":"missing"}
+]
+```
+
+A submitted receipt identifies the queue request's exact `requested_at`.
+Supply `coalesced`, `missing`, `cancelled`, `paused` or `deferred` only with
+evidence for that slot. A daily count alone cannot identify which trigger
+was merged. A receipt can include measured `cost_usd` and
+`memory_full_avg60` (0–100) for the scorecard. Omit unknown measurements.
+
+For a service with one schedule and no manual starts, coalescing or
+submissions crossing into the next slot, substitute `--exclusive` for
+`--submissions receipts.json`. This attributes each queue request to its
+preceding calendar mark. For a historical interval, use `--before 1800000900`
+to exclude later requests. Completions after that boundary still count.
+Only use this mode with evidence the service was managed throughout.
+
+A late submission arrived strictly after the grace period. First wait
+starts at queue submission. Completion delay ends when the dispatcher
+records the outcome. Retries stay with their original request. Only
+`verified` counts towards verified output, never a successful exit alone.
+Future slots and unobserved slots within grace are excluded from
+`verified_fraction`. Unknown, coalesced and unresolved slots stay in its
+denominator. Inspect `coverage_partial` before comparing periods.
+
+The command reads retained decisions through a fixed sequence. A gap
+inside the window, an ambiguous request or an absent receipt leaves
+unproven work unknown. A service with no queue record cannot be inspected.
+Exit zero indicates a report was produced, not that every job succeeded.
+Never replay a job on the basis of missing evidence alone.

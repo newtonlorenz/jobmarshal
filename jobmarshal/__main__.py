@@ -35,7 +35,11 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("/etc/jobmarshal/config.json"))
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobmarshal"))
     commands = parser.add_subparsers(dest="command", required=True)
+    from . import slots, scorecard, trail
     coordination.register(commands)
+    trail.register(commands)
+    slots.register(commands)
+    scorecard.register(commands)
     batch = commands.add_parser("batch-size", help="read the current bounded batch recommendation")
     batch.add_argument("unit")
     shadow = commands.add_parser("shadow", help="preview admission without queueing or starting anything")
@@ -44,6 +48,8 @@ def main():
     for name in ("request", "resolve", "pause", "resume"):
         command = commands.add_parser(name)
         command.add_argument("unit")
+        if name == "resolve":
+            command.add_argument("--expected-resolution")
     for name in ("report", "check", "inventory"):
         commands.add_parser(name)
     tick = commands.add_parser("tick")
@@ -58,15 +64,21 @@ def main():
     agent = commands.add_parser("agent-check", help="advise a read-only monitoring hook")
     agent.add_argument("--host", metavar="SSH_ALIAS")
     agent.add_argument("--expect", action="append", default=[], metavar="SCHEDULED_SERVICE")
+    agent.add_argument("--watch", action="append", default=[], metavar="DAEMON.service")
     agent.add_argument("--history", type=Path, metavar="DIR", help="track rolling success on this operator machine")
     agent.add_argument("--max-wait", type=int, default=3600, metavar="SECONDS")
     ci = commands.add_parser("github", help="read recent workflow runs with the operator's GitHub CLI")
     ci.add_argument("repository")
     ci.add_argument("--workflow")
     ci.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=30)
+    ci.add_argument("--runner-details", type=int, choices=range(1, 101), metavar="1..100",
+                    help="sample job timings and repeated failed steps for the latest N runs")
     ui = commands.add_parser("dashboard", help="open a private, live job dashboard")
     ui.add_argument("--host", action="append", default=[], metavar="SSH_ALIAS")
     ui.add_argument("--manage", action="store_true", help="allow queue, pause and resume actions")
+    ui.add_argument("--allow-unit", action="append", default=[], metavar="HOST/UNIT")
+    ui.add_argument("--allow-action", action="append", choices=("request", "pause", "resume", "resolve"))
+    ui.add_argument("--audit-dir", type=Path, default=Path.home() / ".local/state/jobmarshal")
     ui.add_argument("--github", metavar="OWNER/REPO", help="include recent Actions runs using local gh")
     ui.add_argument("--workflow", help="limit Actions runs to one workflow")
     ui.add_argument("--port", type=int, default=0, help="local loopback port (default: choose an unused port)")
@@ -91,6 +103,20 @@ def main():
                 config = queue.policy(json.loads(args.config.read_text()))
                 snapshot = inventory.collect(args.state_dir, config, now)
             advice = assess(snapshot, args.expect, args.max_wait, legacy=args.legacy_host)
+            if args.watch:
+                from .telemetry import watch
+                if not args.history or not queue.unit_list(args.watch) or not all(
+                        u.endswith(".service") for u in args.watch):
+                    raise ValueError("watch requires a history directory and service names")
+                with queue.locked(args.history, "daemons") as (path, data):
+                    prior = data.setdefault(snapshot["host"], {})
+                    reports = watch(snapshot, args.watch, prior)
+                    prior.update(reports)
+                    queue.save(path, data)
+                advice["daemons"] = reports
+                for unit, report in reports.items():
+                    if report["status"] in {"missing", "inactive", "restarted"}:
+                        advice["issues"].append({"unit": unit, "problem": "daemon_" + report["status"]})
             if args.history:
                 from .history import observe
                 def read_decisions(unit, after, through):
@@ -112,6 +138,9 @@ def main():
             return 0
         if args.command == "github":
             result = github(args.repository, args.workflow, args.limit)
+            if args.runner_details:
+                from . import ci_report
+                result["runner_details"] = ci_report.inspect(args.repository, result["runs"][:args.runner_details])
         elif args.command == "decisions":
             result = queue.decisions(args.state_dir, args.unit, args.after, args.through, args.limit)
         elif args.command == "feedback":
@@ -129,14 +158,15 @@ def main():
             elif args.command == "check":
                 result = {"valid": True, "managed": sorted(config["jobs"])}
             elif args.command in {"request", "resolve"}:
-                result = queue.request(args.state_dir, config["jobs"], args.unit, now,
-                                       resolve=args.command == "resolve")
+                result = queue.request(args.state_dir, config["jobs"], args.unit, None,
+                                       resolve=args.command == "resolve",
+                                       expected_resolution=getattr(args, "expected_resolution", None))
             elif args.command in {"pause", "resume"}:
-                result = queue.set_paused(args.state_dir, config["jobs"], args.unit, args.command == "pause", now)
+                result = queue.set_paused(args.state_dir, config["jobs"], args.unit, args.command == "pause")
             elif args.command == "inventory":
                 result = inventory.collect(args.state_dir, config, now)
             elif args.command == "tick":
-                result = queue.tick(args.state_dir, config, now)
+                result = queue.tick(args.state_dir, config, None)
             else:
                 result = queue.report(args.state_dir, config, now)
         if args.command != "tick" or not args.quiet:

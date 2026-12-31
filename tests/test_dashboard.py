@@ -75,6 +75,23 @@ class DashboardHTTP(unittest.TestCase):
             self.assertTrue(state["copy-check.service"]["paused"])
 
 
+    def test_scoped_operator_records_only_allowed_controls(self):
+        args = self.operator.args
+        args.allow_unit = ["local/copy-check.service"]
+        args.allow_action = ["pause", "resolve"]
+        self.server.operator = self.operator = Operator(args, None)
+        valid = self.valid_headers()
+        action = {"host": "local", "unit": "copy-check.service", "action": "pause"}
+        for update in ({"action": "resolve"}, {"action": "request"}, {"unit": "other.service"},
+                       {"reason": "arbitrary private text"}):
+            self.assertEqual(self.call("POST", "/api/action", valid, {**action, **update})[0], 400)
+        self.assertEqual(self.call("POST", "/api/action", valid, action)[0], 200)
+        with locked(self.directory, "controls") as (_, audit):
+            self.assertEqual(len(audit["actions"]), 1)
+            self.assertEqual(audit["actions"][0]["result"], "acknowledged")
+            self.assertNotIn(self.operator.token, json.dumps(audit))
+
+
 class Inventory(unittest.TestCase):
     def test_transient_description_never_returns_its_launch_command(self):
         self.assertEqual(description({"Transient": "yes", "Description": "/usr/bin/example --key private"}),

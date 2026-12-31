@@ -2,12 +2,15 @@
 
 import re
 from graphlib import TopologicalSorter, CycleError
+from pathlib import Path
 
-from . import systemd
+from . import outcomes, systemd
 
 
 DEFAULTS = {
     "lane": "default", "depends_on": {}, "after_completion_seconds": 0,
+    "use_exit_clock": False, "after_start_seconds": 0, "boot_delay_seconds": None, "first_delay_seconds": None,
+    "max_queue_seconds": 0, "late_policy": "run", "upstream_receipt": None,
     "memory_mib": 0, "cpu_slots": 0, "max_load_per_cpu": None, "batch": None,
 }
 
@@ -28,6 +31,19 @@ def validate(job):
         and (load is None or type(load) in (float, int) and 0 < load <= 100)
     ):
         raise ValueError("invalid lane, capacity or dependency policy")
+    delays = [job[k] for k in ("boot_delay_seconds", "first_delay_seconds") if job[k] is not None]
+    if (type(job["use_exit_clock"]) is not bool or (job["use_exit_clock"] and not job["after_completion_seconds"])
+            or not bounded(job["after_start_seconds"], 0, 31536000)
+            or (job["after_completion_seconds"] and job["after_start_seconds"])
+            or len(delays) > 1 or any(not bounded(n, 0, 31536000) for n in delays)
+            or (delays and not (job["after_completion_seconds"] or job["after_start_seconds"]))):
+        raise ValueError("invalid recurrence or initial delay")
+    if (not bounded(job["max_queue_seconds"], 0, 31536000)
+            or job["late_policy"] not in ("run", "hold")
+            or (job["late_policy"] == "hold" and not job["max_queue_seconds"])):
+        raise ValueError("invalid queue deadline")
+    if job["upstream_receipt"] is not None:
+        validate_upstream(job["upstream_receipt"])
     batch = job["batch"]
     if batch is not None and not (
         isinstance(batch, dict) and set(batch) == {"min", "max", "target_seconds"}
@@ -35,6 +51,50 @@ def validate(job):
         and bounded(batch["target_seconds"], 1, 86400)
     ):
         raise ValueError("invalid batch bounds")
+
+
+def validate_upstream(spec):
+    keys = {"path", "producer", "result_id", "max_age_seconds", "max_lag_seconds"}
+    if not isinstance(spec, dict) or set(spec) != keys:
+        raise ValueError("invalid upstream receipt settings")
+    path = spec["path"]
+    if (not isinstance(path, str) or not path.startswith("/") or str(Path(path)) != path
+            or path.startswith("//") or not Path(path).name or ".." in Path(path).parts
+            or any(c in path for c in "*?[\0")
+            or any(not isinstance(spec[key], str) or not re.fullmatch(r"[a-zA-Z0-9._@:-]{1,160}", spec[key])
+                   for key in ("producer", "result_id"))
+            or not bounded(spec["max_age_seconds"], 1, 31536000)
+            or not bounded(spec["max_lag_seconds"], 0, 31536000)):
+        raise ValueError("invalid upstream receipt policy")
+
+
+def upstream_hold(spec, now):
+    """Read the trusted local mirror. Copy time cannot refresh a stale producer result."""
+    try:
+        parent = Path(spec["path"]).parent
+        if parent.resolve(strict=True) != parent:
+            return "upstream receipt unavailable"
+        path, stamp = outcomes.latest(spec)
+        if stamp is None:
+            return "upstream receipt unavailable"
+        record = outcomes.read_object(path, stamp)
+    except (OSError, ValueError, RuntimeError):
+        return "upstream receipt unavailable"
+    fields = {"schema", "status", "producer", "result_id", "completed_at", "observed_at", "lag_seconds"}
+    if (record.keys() != fields or record["schema"] != "jobmarshal/upstream-v1" or record["status"] != "verified"
+            or record.get("producer") != spec["producer"] or record.get("result_id") != spec["result_id"]):
+        return "upstream result not verified"
+    completed = record.get("completed_at")
+    observed = record.get("observed_at")
+    lag = record.get("lag_seconds")
+    if (not bounded(completed, 0, now) or not bounded(observed, completed, now)
+            or not bounded(lag, 0, 2**63 - 1)):
+        return "invalid upstream observation"
+    if now - completed > spec["max_age_seconds"]:
+        return "stale upstream result"
+    if lag + (now - observed) > spec["max_lag_seconds"]:
+        return "upstream lag exceeds limit"
+    return None
 
 
 def timer_target(timer, timers):
@@ -126,9 +186,17 @@ def estimate(job, row, now=None):
     return max(job["memory_mib"], (max(row.get("recent_peaks", []), default=0) * 5 + 3) // 4)
 
 
+def overdue(job, row, now):
+    """Measure admission delay once per request, independently of retry delays."""
+    return (job["max_queue_seconds"] > 0 and row.get("state") == "queued"
+            and ("queue_deadline_at" in row or now - row["requested_at"] > job["max_queue_seconds"]))
+
+
 def constraints(name, job, config, state, units, resources, active, now):
     row = state.get(name, {})
     reasons = []
+    if job["late_policy"] == "hold" and overdue(job, row, now):
+        reasons.append("queue deadline exceeded")
     if row.get("paused"):
         reasons.append("paused")
     if row.get("state") == "uncertain":
@@ -139,6 +207,9 @@ def constraints(name, job, config, state, units, resources, active, now):
         reasons.append("failure cooldown")
     if not systemd.managed(units[name]):
         reasons.append("requires a loaded oneshot service with Restart=no and RemainAfterExit=no")
+    if job["upstream_receipt"] is not None:
+        if reason := upstream_hold(job["upstream_receipt"], now):
+            reasons.append(reason)
     for dep, age in job["depends_on"].items():
         prior = state.get(dep, {})
         stamp = prior.get("last_run", {}).get("completed_at")

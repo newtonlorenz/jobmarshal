@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import re
 import secrets
 import subprocess
 import time
@@ -10,7 +11,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 
-from . import inventory, queue
+from . import controls, inventory, queue
 from .remote import HOST_ALIAS, ssh
 
 
@@ -27,6 +28,13 @@ class Operator:
         self.hosts = list(dict.fromkeys(args.host)) or ["local"]
         self.remote = bool(args.host)
         self.manage = args.manage
+        self.actions = set(getattr(args, "allow_action", None) or ("request", "pause", "resume"))
+        self.targets = set(getattr(args, "allow_unit", []))
+        for target in self.targets:
+            host, _, unit = target.partition("/")
+            if host not in self.hosts or not queue.UNIT.fullmatch(unit) or not unit.endswith(".service"):
+                raise ValueError("use a configured HOST/UNIT for --allow-unit")
+        self.audit_dir = getattr(args, "audit_dir", args.state_dir)
         self.args = args
         self.github = github
         self.session = secrets.token_urlsafe(32)
@@ -60,22 +68,42 @@ class Operator:
             ci = pool.submit(self.read_ci)
             hosts = list(pool.map(self.read_host, self.hosts))
             return {"hosts": hosts, "ci": ci.result(), "can_manage": self.manage,
+                    "allowed_actions": sorted(self.actions), "allowed_units": sorted(self.targets),
                     "token": self.token if self.manage else None}
 
     def action(self, payload):
-        if not isinstance(payload, dict) or set(payload) != {"action", "host", "unit"}:
+        if not self.manage or not isinstance(payload, dict) or set(payload) - {"reason", "resolution_id"} != {"action", "host", "unit"}:
             raise ValueError("invalid action")
         action, host, unit = payload["action"], payload["host"], payload["unit"]
         if (not all(isinstance(value, str) for value in (action, host, unit))
                 or action not in ACTIONS or host not in self.hosts
                 or not queue.UNIT.fullmatch(unit) or not unit.endswith(".service")):
             raise ValueError("invalid action target")
+        if action not in self.actions or (self.targets and f"{host}/{unit}" not in self.targets):
+            raise ValueError("control not allowed for this session")
+        reason = payload.get("reason", "operator")
+        if not isinstance(reason, str) or reason not in ("operator", "maintenance", "recovery", "receipt_checked"):
+            raise ValueError("invalid control reason")
+        if action == "resolve" and reason != "receipt_checked":
+            raise ValueError("confirm inspection of the original receipt before requeueing")
+        resolution = payload.get("resolution_id")
+        if action == "resolve":
+            if not isinstance(resolution, str) or not re.fullmatch(r"[a-f0-9]{32}", resolution):
+                raise ValueError("inspect the current uncertain attempt on a compatible host")
+        elif resolution is not None:
+            raise ValueError("unexpected resolution")
+        return controls.audit(self.audit_dir, action, host, unit, reason,
+                              lambda: self.execute(action, host, unit, resolution), resolution)
+
+    def execute(self, action, host, unit, resolution):
         if self.remote:
-            return ssh(host, action, unit, legacy=self.args.legacy_host)
+            options = ("--expected-resolution", resolution) if resolution else ()
+            return ssh(host, action, unit, *options, legacy=self.args.legacy_host)
         jobs = self.policy()["jobs"]
         if action in {"pause", "resume"}:
             return queue.set_paused(self.args.state_dir, jobs, unit, action == "pause")
-        return queue.request(self.args.state_dir, jobs, unit, int(time.time()), resolve=action == "resolve")
+        return queue.request(self.args.state_dir, jobs, unit, None, resolve=action == "resolve",
+                             expected_resolution=resolution)
 
 
 class Handler(BaseHTTPRequestHandler):

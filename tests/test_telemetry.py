@@ -87,6 +87,22 @@ class Journal(unittest.TestCase):
         self.assertEqual(report["incidents"][0]["count"], telemetry.LIMITS[telemetry.UNIT_FAILED])
         self.assertFalse(report["incidents"][0]["later_activation"])
 
+    def test_watch_requires_consistent_observations_and_flags_a_restart(self):
+        service = {"ActiveState": "active", "SubState": "running", "NRestarts": "2",
+                   "ExecMainStartTimestampMonotonic": "987"}
+        self.job["systemd"] = service
+        snapshot = self.snapshot()
+        prior = telemetry.watch(snapshot, [UNIT], {})
+        self.assertEqual(prior[UNIT]["status"], "observing")
+        snapshot["checked_at"] += 310
+        prior = telemetry.watch(snapshot, [UNIT], prior)
+        self.assertEqual(prior[UNIT]["status"], "stable_process")
+        self.assertEqual(prior[UNIT]["workload_progress"], "unverified")
+        service.update(NRestarts="3")
+        self.assertEqual(telemetry.watch(snapshot, [UNIT], prior)[UNIT]["status"], "restarted")
+        snapshot["jobs"] = []
+        self.assertEqual(telemetry.watch(snapshot, [UNIT], prior)[UNIT]["status"], "missing")
+
     def test_restarting_daemon_with_no_timer_is_visible_between_failures(self):
         self.job.update(managed=False, timers=[], state="running")
         service = self.job["systemd"] = {"Restart": "always", "NRestarts": "2"}
