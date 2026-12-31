@@ -88,3 +88,27 @@ A dependency is never started implicitly. Use a receipt on its producer.
   missing submissions, coalesced requests, deferrals and outstanding work.
   New counters start on upgrade. Never infer historical coverage from a
   zero count. Removing a policy does not erase the queue.
+
+## Optional wake after submission
+
+For frequent eligible work, the dispatcher interval adds queue delay. On
+systemd hosts supporting `OnSuccess=` and `ExecCondition=`, install the
+following pair **together** from this checkout. Keep the dispatcher timer
+active for retries, reconciliation and recovery. Confirm ordinary timer
+operation and check the unit names first.
+
+```sh
+sudo install -D -m 644 examples/fast-wake/dispatcher.conf /etc/systemd/system/jobmarshal.service.d/wake.conf
+sudo install -D -m 644 examples/fast-wake/request.conf /etc/systemd/system/jobmarshal-request@.service.d/wake.conf
+sudo systemctl daemon-reload
+```
+
+A successful request unit now wakes the same dispatcher. The workload still
+passes admission. Concurrent starts can coalesce. A missed wake leaves a
+durable request for the next tick. CLI requests outside systemd still wait
+for a tick. The condition also prevents manual starts of the dispatcher
+service during a maintenance stop of its timer. An already running tick
+may finish. Always drain and check the queue before changing ownership.
+Keep bursts below the host's service start limits. Monitor dispatcher
+failures and queue delay. To roll back, remove both wake.conf files,
+reload systemd and check the next periodic tick.

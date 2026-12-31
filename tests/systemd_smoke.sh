@@ -8,8 +8,11 @@ blocker=jobmarshal-smoke-blocker.service
 anchor=jobmarshal-smoke-anchor.timer
 request="jobmarshal-request@$job"
 template=jobmarshal-request@.service
+dispatcher=jobmarshal-smoke-dispatch.service
+recovery=jobmarshal-smoke-dispatch.timer
 cleanup() {
-    systemctl stop "$anchor" "$request" "$job" "$blocker" || true
+    systemctl stop "$anchor" "$request" "$job" "$blocker" "$recovery" "$dispatcher" || true
+    rm -f "/run/systemd/system/$dispatcher" "/run/systemd/system/$recovery"
     rm -f "/run/systemd/system/$job" "/run/systemd/system/$blocker" "/run/systemd/system/$anchor" "/run/systemd/system/$template"
     systemctl daemon-reload
     rm -rf "$work"
@@ -49,7 +52,19 @@ chmod 755 "$work/submit"
 sed -e "s|/usr/local/bin/jobmarshal|$work/submit|" -e '/^StateDirectory/d' \
     examples/jobmarshal-request@.service > "/run/systemd/system/$template"
 printf 'ReadWritePaths=%s\n' "$work" >> "/run/systemd/system/$template"
+# Exercise the opt-in request wake under a private dispatcher name. A one-hour
+# periodic tick makes it impossible for polling to explain an immediate start.
+sed "s/jobmarshal.service/$dispatcher/" examples/fast-wake/request.conf >> "/run/systemd/system/$template"
+sed -e "s|/usr/local/bin/jobmarshal|$work/submit|" -e '/^StateDirectory/d' \
+    examples/jobmarshal.service > "/run/systemd/system/$dispatcher"
+printf 'ReadWritePaths=%s\n' "$work" >> "/run/systemd/system/$dispatcher"
+sed "s/jobmarshal.timer/$recovery/" examples/fast-wake/dispatcher.conf >> "/run/systemd/system/$dispatcher"
+cat > "/run/systemd/system/$recovery" <<UNIT
+[Timer]
+OnActiveSec=1h
+UNIT
 systemctl daemon-reload
+systemctl start "$recovery"
 systemctl start "$blocker"
 systemctl start "$anchor"
 for attempt in 1 2 3 4 5; do
@@ -60,15 +75,31 @@ if ! test -f "$work/state/queue.json"; then
     journalctl -u "$request" --no-pager -n 12
     exit 1
 fi
-run tick | python3 -c 'import json,sys; assert "protected unit" in next(iter(json.load(sys.stdin).values()))["reason"]'
+for attempt in 1 2 3 4 5; do
+    grep -q 'protected unit' "$work/state/queue.json" && break
+    sleep 1
+done
+grep -q 'protected unit' "$work/state/queue.json"
 test ! -e "$work/ran"
 run shadow --record | python3 -c 'import json,sys; assert json.load(sys.stdin)["decisions"]["jobmarshal-smoke.service"]["decision"] == "hold"'
 test ! -e "$work/ran"
+# Pausing the timer for maintenance must also inhibit a successful request wake.
+systemctl stop "$recovery"
 systemctl stop "$blocker"
-run tick
+systemctl start "$request"
+sleep 1
+test ! -e "$work/ran"
+systemctl start "$recovery"
+systemctl start "$request"
+for attempt in 1 2 3 4 5; do
+    test ! -s "$work/ran" || break
+    sleep 1
+done
+test -s "$work/ran"
 for attempt in 1 2 3 4 5; do
     run tick > "$work/result.json"
     if python3 -c 'import json,sys; sys.exit(next(iter(json.load(sys.stdin).values()))["state"] != "succeeded")' < "$work/result.json"; then
+        python3 -c 'import json,sys; assert next(iter(json.load(sys.stdin).values()))["attempts"] == 1' < "$work/result.json"
         test -s "$work/ran"
         run feedback --limit 1 | python3 -c 'import json,sys; assert json.load(sys.stdin)["events"][0]["verification"] == "verified"'
         run inventory | python3 -c 'import json,sys; jobs=json.load(sys.stdin)["jobs"]; assert any(job["unit"] == "jobmarshal-smoke.service" and job["managed"] and job["timers"] for job in jobs)'
