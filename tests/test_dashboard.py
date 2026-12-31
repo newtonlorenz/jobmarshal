@@ -44,6 +44,38 @@ class DashboardHTTP(unittest.TestCase):
         return {"Origin": f"http://{self.server.local_host}", "Content-Type": "application/json",
                 "Cookie": f"jobmarshal={self.operator.session}", "X-JobMarshal-Token": self.operator.token}
 
+    def test_application_checks_follow_only_the_selected_host_and_refresh(self):
+        from unittest.mock import patch
+        path = self.directory.parent / "private.json"
+        report = {"host": "build01", "checked_at": "1970-01-01T00:01:00Z",
+                  "findings": [{"key": "catalogue", "state": "alert", "message": "private text"}]}
+        path.write_text(json.dumps(report))
+        args = Namespace(host=["west", "east"], legacy_host=False, manage=False, state_dir=self.directory,
+                         github=None, health_report=[f"west={path}"], require_health=["west/reader.service/catalogue"])
+        operator = Operator(args, None)
+        def snapshot(name, *args, **kwargs):
+            return {"host": "build01" if name == "west" else "build02", "checked_at": 80,
+                    "jobs": [{"unit": "reader.service", "managed": False, "state": "running"},
+                             {"unit": "jobmarshal.service", "managed": False, "state": "scheduled",
+                              "timers": [{"unit": "jobmarshal.timer", "active": "active"}]}]}
+
+        with patch("jobmarshal.dashboard.ssh", side_effect=snapshot):
+            data = operator.overview()
+            self.assertFalse(data["can_manage"])
+            self.assertNotIn("private", json.dumps(data))
+            west, east = data["hosts"]
+            self.assertEqual(west["advice"]["issues"][0]["problem"], "output_alert")
+            self.assertNotIn("health", east["advice"])
+            report["findings"][0]["state"] = "ok"
+            path.write_text(json.dumps(report))
+            self.assertEqual(operator.read_host("west")["advice"]["issues"], [])
+            path.unlink()
+            self.assertEqual(operator.read_host("west")["advice"]["health"][0]["state"], "unavailable")
+        for spec in ([], ["east/reader.service/catalogue"], ["west/invalid"]):
+            args.require_health = spec
+            with self.assertRaises(ValueError):
+                Operator(args, None)
+
     def test_assets_and_local_host_guard(self):
         self.assertEqual(self.call("GET", "/")[0], 403)
         self.assertEqual(self.call("GET", "/api/overview")[0], 403)

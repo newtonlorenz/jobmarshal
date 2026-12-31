@@ -35,7 +35,9 @@ def snapshot():
             "journal": {"window_start": now - 86400, "window_end": now,
                         "coverage": "partial", "truncated": ["failures"]},
             "incidents": [{"unit": UNIT, "count": 4, "last_at": now - 510, "result": "timeout"}],
-            "advice": {"issues": [], "decisions": [{"unit": UNIT, "sequence": 4, "action": "verified",
+            "advice": {"health": [{"unit": UNIT, "key": "catalogue", "state": "stale"}],
+                       "issues": [{"unit": UNIT, "problem": "output_unknown", "key": "catalogue"}],
+                       "decisions": [{"unit": UNIT, "sequence": 4, "action": "verified",
                                                      "guidance": "The last receipt was verified."}]}}
     ci = {"repository": "example/demo", "runs": [{"workflowName": "Test", "headBranch": "fix-build",
                                                   "url": "javascript:alert(1)", "status": "in_progress"}],
@@ -95,6 +97,9 @@ def exercise(chrome, width):
         page.locator("#content").get_by_text(expected, exact=False).first.wait_for()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), tab
         assert not page.locator("#content img").count()
+        if tab == "agents":
+            page.get_by_text("Application checks", exact=True).wait_for()
+            page.locator(".row").filter(has_text="catalogue").filter(has_text="stale").first.wait_for()
         if tab == "timeline":
             page.locator("#content").get_by_text("Request merged", exact=False).first.wait_for()
         if tab == "intelligence":
@@ -114,6 +119,15 @@ def exercise(chrome, width):
     dialog.get_by_text("5min after target exit").wait_for()
     assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
     dialog.get_by_text("verified", exact=True).wait_for()
+    # A previous asynchronous close event can arrive after reopening the inspector.
+    page.evaluate("""() => new Promise(resolve => {
+        const dialog = document.querySelector("dialog");
+        dialog.addEventListener("close", () => resolve(true), { once: true });
+        dialog.close();
+        document.querySelector("#content .job-button").click();
+    })""")
+    page.locator("#query").dispatch_event("input")
+    assert dialog.locator('[data-action="pause"]').count() == 1
     for action in ("pause", "resume"):
         dialog.locator(f'[data-action="{action}"]').click()
         dialog.locator('[data-action="resume"]' if action == "pause" else '[data-action="pause"]').wait_for()

@@ -408,11 +408,18 @@ function agents(hosts, jobs) {
       report.append(empty("Agent assessment unavailable."));
       return report;
     }
+    if (advice.health?.length) {
+      report.append(el("h3", "Application checks"));
+      appendRows(report, advice.health, "health/" + host.name, `${host.name} checks`, item => {
+        const job = byKey.get(host.name + "/" + item.unit);
+        return row(job ? jobButton(job) : el("strong", item.unit), item.key, readable(item.state));
+      });
+    }
     report.append(el("h3", "Investigate"));
     if (!advice.issues.length) report.append(muted("No intervention indicated."));
     appendRows(report, advice.issues, "issues/" + host.name, `${host.name} issues`, issue => {
       const job = byKey.get(host.name + "/" + issue.unit);
-      return row(job ? jobButton(job) : el("strong", issue.unit), [readable(issue.problem), issue.guidance].filter(Boolean).join(" · "));
+      return row(job ? jobButton(job) : el("strong", issue.unit), [readable(issue.problem), issue.key, issue.guidance].filter(Boolean).join(" · "));
     });
     if (advice.decisions?.length) report.append(el("h3", "Guidance"));
     appendRows(report, advice.decisions || [], "guidance/" + host.name, `${host.name} decisions`, item => {
@@ -666,6 +673,8 @@ for (const name of ["query", "host", "filter"]) {
 }
 $("refresh").addEventListener("click", refresh);
 $("inspector").addEventListener("close", () => {
+  // A queued close event belongs to the previous selection after a rapid reopen.
+  if ($("inspector").open) return;
   const previous = [...$("content").querySelectorAll("button")].find(b => b.dataset.job === selected);
   previous?.focus({ preventScroll: true });
   selected = null;

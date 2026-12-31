@@ -7,10 +7,9 @@ from . import outcomes, queue, systemd, telemetry
 from .inventory import TIMER_REQUEST
 
 
-def check_health(advice, path, required, max_age, units):
-    """Attach selected external checks without importing free text or changing queue outcomes."""
-    if not path or not required or not 1 <= max_age <= 86400:
-        raise ValueError("supply a health report, required checks and a valid age")
+def health_checks(required, max_age):
+    if not required or not 1 <= max_age <= 86400:
+        raise ValueError("supply required checks and a valid age")
     checks = []
     for spec in required:
         unit, _, key = spec.partition("/")
@@ -20,6 +19,14 @@ def check_health(advice, path, required, max_age, units):
         if (unit, key) not in checks:
             checks.append((unit, key))
 
+    return checks
+
+
+def check_health(advice, path, required, max_age, units):
+    """Attach selected external checks without importing free text or changing queue outcomes."""
+    if not path:
+        raise ValueError("supply a health report")
+    checks = health_checks(required, max_age)
     report = {}
     reason = "unavailable"
     try:

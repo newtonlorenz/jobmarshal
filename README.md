@@ -292,6 +292,17 @@ findings. Use a timezone-aware ISO timestamp and a regular JSON file up to
 1 MiB. Maximum age is 1–86,400 seconds, default 900. These checks do not
 credit a scheduled run, authorise a retry or alter admission.
 
+To show these results in the dashboard’s Agents view, prefix each report
+and check with its configured host alias (or `local` for local inventory).
+Refresh the file atomically from your monitor. The dashboard reads it again
+on each refresh and does not run the monitor or grant control rights.
+
+```sh
+jobmarshal dashboard --host build-worker --host spare \
+  --health-report build-worker=./monitor.json \
+  --require-health build-worker/reader.service/catalogue
+```
+
 ### Measuring improvements
 
 Run this check regularly from one operator account. Keep the directory private.

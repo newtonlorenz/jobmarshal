@@ -10,8 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+from pathlib import Path
 
-from . import controls, inventory, queue
+from . import agent, controls, inventory, queue
 from .remote import HOST_ALIAS, ssh
 
 
@@ -27,6 +28,21 @@ class Operator:
             raise ValueError("use up to ten simple SSH host aliases")
         self.hosts = list(dict.fromkeys(args.host)) or ["local"]
         self.remote = bool(args.host)
+        self.reports = {}
+        self.required = {}
+        self.max_age = getattr(args, "health_max_age", 900)
+        for spec in getattr(args, "health_report", []):
+            host, _, path = spec.partition("=")
+            if host not in self.hosts or not path or host in self.reports:
+                raise ValueError("expected one HOST=FILE per monitored host")
+            self.reports[host] = Path(path)
+        for spec in getattr(args, "require_health", []):
+            host, _, check = spec.partition("/")
+            self.required.setdefault(host, []).append(check)
+        if self.reports.keys() != self.required.keys():
+            raise ValueError("pair health reports with required checks on the same hosts")
+        for checks in self.required.values():
+            agent.health_checks(checks, self.max_age)
         self.manage = args.manage
         self.actions = set(getattr(args, "allow_action", None) or ("request", "pause", "resume"))
         self.targets = set(getattr(args, "allow_unit", []))
@@ -49,8 +65,10 @@ class Operator:
                 data = ssh(name, "inventory", legacy=self.args.legacy_host)
             else:
                 data = inventory.collect(self.args.state_dir, self.policy())
-            from .agent import assess
-            advice = assess(data, [], 3600, legacy=getattr(self.args, "legacy_host", False))
+            advice = agent.assess(data, [], 3600, legacy=getattr(self.args, "legacy_host", False))
+            if name in self.reports:
+                agent.check_health(advice, self.reports[name], self.required[name], self.max_age,
+                                   {job["unit"] for job in data["jobs"]})
             return {"name": name, **data, "advice": advice}
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return {"name": name, "error": str(error)}
