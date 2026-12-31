@@ -162,6 +162,7 @@ def main():
         else:
             config = queue.policy(json.loads(args.config.read_text()))
             if args.command == "batch-size":
+                config = trials.overlay(args.state_dir, config)
                 with queue.locked(args.state_dir) as (_, rows):
                     print(planning.batch_size(rows.get(args.unit, {}), config["jobs"][args.unit]))
                 return 0

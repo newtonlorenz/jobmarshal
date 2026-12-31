@@ -33,8 +33,9 @@ sudo jobmarshal trial stop export.service
 ```
 
 A trial overlays the installed policy from the state directory. It compares
-the next ten finished requests with the ten before it (`--min-runs`). Any of
-these ends the trial and restores the installed values:
+the next ten finished requests with ten earlier ones under the installed policy
+(`--min-runs`). A request that ran under an earlier trial, or partly under each
+policy, counts for neither side. Any of these ends the trial and restores the installed values:
 
 - a memory kill, or two more unsuccessful requests than the earlier window
 - fewer successful, verified or first-attempt requests
@@ -58,7 +59,7 @@ with a [scorecard](scorecard.md) before drawing a wider conclusion.
 ```
 
 The limit starts at `min`. It rises by one, at most every five minutes, when
-a job was held by the limit itself and memory pressure is below half the
+a job was held by the limit alone and memory pressure is below half the
 threshold. It halves above the threshold or after a memory kill. It never
 leaves the range between `min` and `max_parallel`. Lanes, locks and
 reservations still apply. Running jobs are never stopped to meet a lower limit.
@@ -80,5 +81,6 @@ A reboot or a missing output leaves an attempt `uncertain`. By default every
 later request then waits for a person. For a job that is safe to repeat, set
 `"supersede_uncertain": true`. The uncertain attempt stays in the history and
 the next scheduled request runs normally. It never starts while the service is
-still active, and it does not add an early retry. It is rejected with
+still active, and it does not add an early retry. A request that joined an
+attempt lost in a reboot runs once after it. It is rejected with
 `replay_safe: false`. Count `superseded_uncertain` in the daily totals.

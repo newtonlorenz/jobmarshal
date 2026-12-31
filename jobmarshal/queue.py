@@ -224,9 +224,12 @@ def request(directory, jobs, unit, now, resolve=False, expected_resolution=None)
         if expected_resolution is not None and (
                 not resolve or not expected_resolution or row.get("resolution_id") != expected_resolution):
             raise ValueError("the uncertain attempt changed; inspect its current receipt")
-        superseded = bool(row) and row["state"] == "uncertain" and jobs[unit]["supersede_uncertain"]
+        superseded = (bool(row) and row["state"] == "uncertain" and not resolve
+                      and jobs[unit]["supersede_uncertain"])
         if row and row["state"] not in TERMINAL | {"idle"} and not resolve and not superseded:
             count(row, "coalesced")
+            if row["state"] in RUNNING:
+                row["repeat_requested_at"] = now
             record(unit, row, now, coalesced=True)
             save(path, state)
             return row
@@ -494,8 +497,14 @@ def tick(directory, config, now, backend=systemd):
         if check_removed(state, jobs, backend, boot_id, now):
             config = {**config, "draining": True}
         for unit, row in state.items():
+            if unit in jobs and row["state"] in RUNNING | {"queued", "retry_wait"}:
+                evidence.track_policy(row, config["identities"][unit])
+        repeats = []
+        for unit, row in state.items():
             if row["state"] not in RUNNING or unit not in jobs:
                 continue
+            if row["boot"] != boot_id and jobs[unit]["supersede_uncertain"] and "repeat_requested_at" in row:
+                repeats.append(unit)
             reconcile(row, units[unit], jobs[unit], boot_id, now, monotonic_us)
         for row in state.values():
             # Covers every way an attempt can end, including a reboot or a removed policy.
@@ -503,6 +512,13 @@ def tick(directory, config, now, backend=systemd):
                 evidence.remember(row)
                 if row["state"] != "retry_wait":
                     row["remembered"] = row["requested_at"]
+        for unit in repeats:
+            # The reboot ended the attempt this request was joined to. Without it a daily job would lose a day.
+            record(unit, state[unit], now)
+            state[unit] = new_request(state[unit], state[unit]["repeat_requested_at"])
+            evidence.track_policy(state[unit], config["identities"][unit])
+            count(state[unit], "superseded_uncertain")
+            record(unit, state[unit], now)
         dispatched = []
         limited = False
         for selected, proposed in admission_order(config, state, units, resources, timers, now):
@@ -510,7 +526,7 @@ def tick(directory, config, now, backend=systemd):
             if proposed["decision"] != "eligible":
                 reason = "; ".join(proposed["reasons"]) or "service active"
                 evidence.note_hold(state[selected], proposed["reasons"])
-                limited |= bool({"parallel limit", "another managed job is active"} & set(proposed["reasons"]))
+                limited |= capacity.only_blocker(proposed["reasons"])
                 if dispatched and reason == "another managed job is active":
                     reason = f"queued behind {dispatched[0]}"
                 # Preserve the actual failure while a retry is sleeping.
@@ -550,18 +566,24 @@ def tick(directory, config, now, backend=systemd):
 def tune(directory, config, state, resources, now, limited):
     """Runs under the queue lock once dispatch is durable. Its failure leaves the last safe settings."""
     from . import trials
-    try:
-        trials.settle(directory, config, state, now)
-        if config["adaptive_parallel"] is not None:
-            saved = capacity.read(directory)
-            killed = any(row.get("finished_at") == now
-                         and row.get("last_run", {}).get("classification") == "oom_kill" for row in state.values())
-            updated = capacity.adjust(config, saved, resources.get("memory_full_avg60"), now,
-                                      limited=limited, memory_failure=killed)
-            if updated != saved:
-                save(directory / f"{capacity.FILE}.json", updated)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+    for step in (lambda: trials.settle(directory, config, state, now),
+                 lambda: adapt(directory, config, state, now, resources, limited)):
+        try:
+            step()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+
+
+def adapt(directory, config, state, now, resources, limited):
+    if config["adaptive_parallel"] is None:
+        return
+    saved = capacity.read(directory)
+    killed = any(run.get("finished_at") == now and evidence.memory_kill(run)
+                 for run in (row.get("last_run", {}) for row in state.values()))
+    updated = capacity.adjust(config, saved, resources.get("memory_full_avg60"), now,
+                              limited=limited, memory_failure=killed)
+    if updated != saved:
+        save(directory / f"{capacity.FILE}.json", updated)
 
 
 def report(directory, config, now, backend=systemd):

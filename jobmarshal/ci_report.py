@@ -1,4 +1,4 @@
-"""Read-only runner timing and repeated failure analysis for one GitHub workflow."""
+"""Read-only runner timing and repeated failure analysis for recent GitHub workflow runs."""
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -45,11 +45,12 @@ def flaky(jobs):
     seen = defaultdict(lambda: defaultdict(set))
     for job in jobs:
         if job.get("head_sha") and job.get("conclusion") in {"success", "failure"}:
-            seen[job["name"], job["head_sha"]][job["conclusion"]].add(job["run_id"])
+            seen[job.get("workflow_name"), job["name"], job["head_sha"]][job["conclusion"]].add(job["run_id"])
     names = defaultdict(int)
-    for (name, _), outcomes in seen.items():
-        names[name] += len(outcomes) == 2
-    return [{"job": name, "commits": count} for name, count in sorted(names.items()) if count]
+    for (workflow, name, _), outcomes in seen.items():
+        names[workflow or "", name] += len(outcomes) == 2
+    return [{"workflow": workflow, "job": name, "commits": count}
+            for (workflow, name), count in sorted(names.items()) if count]
 
 
 def advise(groups, repeated, unstable):
@@ -84,8 +85,8 @@ def summarise(jobs):
         if job.get("conclusion") == "failure":
             for step in job.get("steps") or []:
                 if step.get("conclusion") == "failure":
-                    failures[job["name"], step["name"]].add(job["run_id"])
-                    commits[job["name"], step["name"]].add(job.get("head_sha"))
+                    failures[job.get("workflow_name") or "", job["name"], step["name"]].add(job["run_id"])
+                    commits[job.get("workflow_name") or "", job["name"], step["name"]].add(job.get("head_sha"))
     groups = []
     for runner, items in sorted(runners.items()):
         group = {"runner": runner, "jobs": len(items)}
@@ -100,8 +101,9 @@ def summarise(jobs):
         group["discarded_seconds"] = sum(elapsed(j.get("started_at"), j.get("completed_at")) or 0
                                          for j in items if j.get("conclusion") == "cancelled")
         groups.append(group)
-    repeated = [{"job": job, "step": step, "runs": sorted(ids), "commits": len(commits[job, step] - {None})}
-                for (job, step), ids in sorted(failures.items()) if len(ids) > 1]
+    repeated = [{"workflow": workflow, "job": job, "step": step, "runs": sorted(ids),
+                 "commits": len(commits[workflow, job, step] - {None})}
+                for (workflow, job, step), ids in sorted(failures.items()) if len(ids) > 1]
     unstable = flaky(jobs)
     return {"runners": groups, "repeated_steps": repeated, "unstable_jobs": unstable,
             "advice": advise(groups, repeated, unstable)}

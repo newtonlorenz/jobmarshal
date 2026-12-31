@@ -4,6 +4,7 @@ A trial overlays the installed policy inside the dispatcher's state directory. T
 never changes. Removing or losing the trial record always returns the job to that file.
 """
 
+import hashlib
 import json
 import secrets
 import time
@@ -14,15 +15,37 @@ TUNABLE = {"priority", "memory_mib", "cpu_slots", "max_load_per_cpu", "max_memor
            "min_available_mib", "retry_delay_seconds", "cooldown_seconds", "batch"}
 LIVE = {"active", "kept"}
 FILE = "trials"
+COUNTS = ("runs", "succeeded", "verified", "first_attempt")
+TIMINGS = ("mean_wait_seconds", "p95_wait_seconds", "mean_duration_seconds")
+
+
+def measured(summary):
+    return (isinstance(summary, dict) and all(type(summary.get(key)) is int for key in COUNTS)
+            and all(summary.get(key) is None or type(summary[key]) in (int, float) for key in TIMINGS))
+
+
+def well_formed(trial):
+    """Check every field that later decisions read, so one damaged entry cannot affect the others."""
+    return (isinstance(trial, dict) and trial.get("status") in LIVE and isinstance(trial.get("id"), str)
+            and isinstance(trial.get("patch"), dict) and isinstance(trial.get("previous"), dict)
+            and trial["patch"].keys() == trial["previous"].keys() and not trial["patch"].keys() - TUNABLE
+            and all(type(trial.get(key)) is int for key in ("started_at", "expires_at", "min_runs"))
+            and measured(trial.get("baseline")) and (trial["status"] == "active" or measured(trial.get("result"))))
 
 
 def read(directory):
-    """A damaged record must never stop dispatch. It means no trial. Writers hold the queue lock."""
-    try:
-        data = json.loads((directory / f"{FILE}.json").read_text())
-        return data if isinstance(data, dict) and isinstance(data.get("current"), dict) else {}
-    except (OSError, ValueError):
+    """Return sound entries only. A damaged one means no trial. Writers hold the queue lock."""
+    data = evidence.load(directory / f"{FILE}.json")
+    if not isinstance(data, dict) or not isinstance(data.get("current"), dict):
         return {}
+    history = data.get("history")
+    return {"current": {unit: trial for unit, trial in data["current"].items() if well_formed(trial)},
+            "history": [t for t in history if isinstance(t, dict)] if isinstance(history, list) else []}
+
+
+def identity(job):
+    """Name the installed policy that produced a result."""
+    return hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def checked(unit, job, patch):
@@ -35,20 +58,21 @@ def checked(unit, job, patch):
 
 
 def applicable(unit, trial, jobs):
-    return (unit in jobs and isinstance(trial, dict) and trial.get("status") in LIVE
-            and all(jobs[unit].get(key) == value for key, value in trial["previous"].items()))
+    return unit in jobs and all(jobs[unit].get(key) == value for key, value in trial["previous"].items())
 
 
 def overlay(directory, config):
     current = read(directory).get("current", {})
     jobs = dict(config["jobs"])
+    identities = {unit: identity(job) for unit, job in jobs.items()}
     for unit, trial in current.items():
         try:
             if applicable(unit, trial, jobs):
                 jobs[unit] = checked(unit, jobs[unit], trial["patch"])
+                identities[unit] = trial["id"]
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
-    return {**config, "jobs": jobs}
+    return {**config, "jobs": jobs, "identities": identities}
 
 
 def start(directory, config, unit, patch, reason, *, min_runs=10, max_days=14, now=None):
@@ -65,11 +89,13 @@ def start(directory, config, unit, patch, reason, *, min_runs=10, max_days=14, n
     with queue.locked(directory) as (_, state):
         data = read(directory)
         current = data.setdefault("current", {})
-        if current.get(unit, {}).get("status") in LIVE:
+        if unit in current:
             raise ValueError("this service already has a trial. Stop it first")
-        before = state.get(unit, {}).get("recent_runs", [])[-min_runs:]
+        # Results from an earlier trial or policy would credit this change with undoing the last one.
+        before = [r for r in state.get(unit, {}).get("recent_runs", []) if r.get("policies") == [identity(job)]]
+        before = before[-min_runs:]
         if len(before) < min_runs:
-            raise ValueError(f"needs {min_runs} earlier results to compare, found {len(before)}")
+            raise ValueError(f"needs {min_runs} earlier results under the installed policy, found {len(before)}")
         trial = {"id": secrets.token_hex(8), "unit": unit, "patch": patch, "previous": previous,
                  "reason": reason.strip()[:240], "started_at": now, "expires_at": now + max_days * 86400,
                  "min_runs": min_runs, "baseline": evidence.summary(before), "status": "active"}
@@ -78,11 +104,18 @@ def start(directory, config, unit, patch, reason, *, min_runs=10, max_days=14, n
         return trial
 
 
-def verdict(trial, runs):
+def results(trial, runs):
+    """Results whose whole life was under this trial."""
+    return [r for r in runs if r.get("policies") == [trial["id"]]]
+
+
+def verdict(trial, touched):
     """Return a final status and the reason, or None while evidence is still building."""
     before = trial["baseline"]
+    runs = results(trial, touched)
     after = evidence.summary(runs)
-    if any(r.get("classification") == "oom_kill" for r in runs):
+    # A request queued before the trial may still have run with its values.
+    if any(evidence.memory_kill(r) and trial["id"] in r.get("policies", []) for r in touched):
         return "reverted", "memory kill during the trial", after
     lost = after["runs"] - after["succeeded"]
     if lost > before["runs"] - before["succeeded"] + 1:
@@ -92,15 +125,14 @@ def verdict(trial, runs):
     for key in ("succeeded", "verified", "first_attempt"):
         if after[key] < before[key]:
             return "reverted", f"fewer {key.replace('_', ' ')} runs", after
-    timings = ("mean_wait_seconds", "p95_wait_seconds", "mean_duration_seconds")
-    if any(before[key] is None or after[key] is None for key in timings):
+    if any(before.get(key) is None or after[key] is None for key in TIMINGS):
         return "reverted", "timing evidence missing", after
-    for key in timings:
+    for key in TIMINGS:
         # Five seconds absorbs one dispatcher interval on jobs that barely wait at all.
         if after[key] > before[key] * 1.25 + 5:
             return "reverted", f"worse {key.replace('_', ' ')}", after
     better = any(after[key] > before[key] for key in ("succeeded", "verified", "first_attempt"))
-    better |= any(before[key] - after[key] > max(1, before[key] * 0.1) for key in timings)
+    better |= any(before[key] - after[key] > max(1, before[key] * 0.1) for key in TIMINGS)
     return ("kept", "measured improvement", after) if better else ("reverted", "no measured improvement", after)
 
 
@@ -113,26 +145,31 @@ def close(data, unit, status, reason, now, after=None):
         data["history"] = [*data.get("history", []), data["current"].pop(unit)][-100:]
 
 
+def settle_one(data, unit, config, state, now):
+    trial = data["current"][unit]
+    job = config["jobs"].get(unit)
+    if job is None:
+        close(data, unit, "cancelled", "service left the policy", now)
+    elif all(job.get(key) == value for key, value in trial["patch"].items()):
+        close(data, unit, "adopted", "the installed policy now has these values", now)
+    elif not applicable(unit, trial, config["jobs"]):
+        close(data, unit, "cancelled", "the installed policy changed", now)
+    elif trial["status"] == "active":
+        runs = state.get(unit, {}).get("recent_runs", [])
+        if decided := verdict(trial, runs):
+            close(data, unit, *decided[:2], now, decided[2])
+        elif now >= trial["expires_at"]:
+            close(data, unit, "expired", "too few runs before the deadline", now, evidence.summary(results(trial, runs)))
+
+
 def settle(directory, config, state, now):
     """Decide finished trials. Called under the queue lock with the installed policy."""
     data = read(directory)
     if not data.get("current"):
         return
     before = json.dumps(data, sort_keys=True)
-    for unit, trial in list(data["current"].items()):
-        job = config["jobs"].get(unit)
-        if job is None:
-            close(data, unit, "cancelled", "service left the policy", now)
-        elif all(job.get(key) == value for key, value in trial["patch"].items()):
-            close(data, unit, "adopted", "the installed policy now has these values", now)
-        elif not applicable(unit, trial, config["jobs"]):
-            close(data, unit, "cancelled", "the installed policy changed", now)
-        elif trial["status"] == "active":
-            runs = [r for r in state.get(unit, {}).get("recent_runs", []) if r["requested_at"] > trial["started_at"]]
-            if decided := verdict(trial, runs):
-                close(data, unit, *decided[:2], now, decided[2])
-            elif now >= trial["expires_at"]:
-                close(data, unit, "expired", "too few runs before the deadline", now, evidence.summary(runs))
+    for unit in list(data["current"]):
+        settle_one(data, unit, config, state, now)
     if json.dumps(data, sort_keys=True) != before:
         queue.save(directory / f"{FILE}.json", data)
 
@@ -141,7 +178,7 @@ def stop(directory, unit, now=None):
     now = int(time.time()) if now is None else now
     with queue.locked(directory):
         data = read(directory)
-        if data.get("current", {}).get(unit, {}).get("status") not in LIVE:
+        if unit not in data.get("current", {}):
             raise ValueError("no trial to stop")
         close(data, unit, "stopped", "stopped by an operator", now)
         queue.save(directory / f"{FILE}.json", data)

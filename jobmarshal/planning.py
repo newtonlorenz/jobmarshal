@@ -223,7 +223,8 @@ def constraints(name, job, config, state, units, resources, active, now):
         reasons.append("another managed job is active" if config["max_parallel"] == 1 else "parallel limit")
     for other in sorted(active):
         peer = config["jobs"][other]
-        if config["max_parallel"] > 1:
+        # An adaptive limit of one can grow, so report the real conflict rather than the limit.
+        if config["max_parallel"] > 1 or config.get("adaptive_parallel"):
             if job["lane"] == peer["lane"]:
                 reasons.append(f"lane occupied: {job['lane']}")
             if set(job["locks"]).intersection(peer["locks"]):

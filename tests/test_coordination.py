@@ -241,7 +241,9 @@ class WorkflowAdvice(unittest.TestCase):
         east, west = report["runners"]
         self.assertEqual((east["busy_seconds"], east["utilisation"], east["discarded_seconds"]), (3600, 1.0, 1200))
         self.assertEqual(west["utilisation"], round(2 / 60, 3))
-        self.assertEqual(report["unstable_jobs"], [{"job": "tests", "commits": 1}])
+        self.assertEqual(report["unstable_jobs"], [{"workflow": "", "job": "tests", "commits": 1}])
+        other = summarise([{**row, "workflow_name": f"flow {row['run_id']}"} for row in busy])
+        self.assertEqual((other["unstable_jobs"], other["repeated_steps"]), ([], []))
         self.assertEqual([(a["kind"], a.get("runner")) for a in report["advice"]], [
             ("runner_saturated", "east"), ("discarded_work", "east"), ("runner_idle_while_waiting", "west"),
             ("unstable_job", None), ("recurring_failure", None)])

@@ -1,6 +1,28 @@
 """Compact per-request results used by advice, incidents and policy trials."""
 
+import json
+
 LIMIT = 60
+
+
+def load(path):
+    """Read an optional tuning record. Any damage means no record, so it can never stop dispatch."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def track_policy(row, identity):
+    """List every policy that applied to one request. Only a request with a single entry supports comparison."""
+    seen = row.setdefault("policies", [])
+    if not seen or seen[-1] != identity:
+        row["policies"] = [*seen, identity][-4:]
+
+
+def memory_kill(run):
+    """The systemd result stays exact when the outcome itself is ambiguous."""
+    return run.get("result") == "oom-kill"
 
 
 def average(values):
@@ -27,9 +49,10 @@ def remember(row):
     run = row.get("last_run", {})
     current = run.get("finished_at") == row["finished_at"]
     entry = {"requested_at": row["requested_at"], "finished_at": row["finished_at"], "state": row["state"],
-             "attempts": row["attempts"], "wait_seconds": row.get("first_wait_seconds")}
+             "attempts": row["attempts"], "wait_seconds": row.get("first_wait_seconds"),
+             "policies": row.get("policies", [])}
     if current:
-        for key in ("verification", "classification", "duration_seconds", "peak_mib"):
+        for key in ("result", "verification", "classification", "duration_seconds", "peak_mib"):
             if run.get(key) is not None:
                 entry[key] = run[key]
     else:

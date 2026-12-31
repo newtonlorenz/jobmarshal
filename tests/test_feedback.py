@@ -1,10 +1,14 @@
 """Recovery from uncertain work, adaptive limits, policy trials, advice and incidents."""
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from jobmarshal.__main__ import main
 from jobmarshal import advise, capacity, evidence, incident, queue, trials
 
 if __package__:
@@ -62,6 +66,27 @@ class Recovery(Case):
         self.assertEqual(sum(day.get("superseded_uncertain", 0) for day in row["daily"].values()), 1)
         self.tick(config, 301)
         self.assertEqual(self.host.starts, [BACKUP, BACKUP])
+
+    def test_request_joined_to_an_attempt_lost_in_a_reboot_still_runs_once(self):
+        for allowed, starts in ((True, 2), (False, 1)):
+            with self.subTest(allowed=allowed):
+                self.setUp()
+                config = self.policy(supersede_uncertain=allowed)
+                self.request(config, 100)
+                self.tick(config, 101)
+                self.host.boot_id = "boot-b"
+                self.host.data[BACKUP].update(ActiveState="inactive", ExecMainStartTimestampMonotonic="0")
+                self.request(config, 190)
+                row = self.tick(config, 200)[BACKUP]
+                self.assertEqual(row["recent_runs"][-1]["classification"], "interrupted")
+                self.tick(config, 215)
+                self.assertEqual(len(self.host.starts), starts)
+
+    def test_an_operator_resolution_is_not_counted_as_automatic(self):
+        config = self.policy(supersede_uncertain=True)
+        self.interrupted(config)
+        row = queue.request(self.directory, config["jobs"], BACKUP, 300, resolve=True)
+        self.assertFalse(any("superseded_uncertain" in day for day in row["daily"].values()))
 
     def test_default_still_waits_for_an_operator(self):
         config = self.policy()
@@ -140,9 +165,42 @@ class Adaptive(Case):
                                          limited=True, memory_failure=True)["limit"], 3)
         self.assertEqual(capacity.adjust(config, {"limit": 500}, 0, 100, limited=False)["limit"], 8)
 
+    def test_backward_clock_never_postpones_relief(self):
+        saved = {"limit": 8, "changed_at": 90_000}
+        self.assertEqual(capacity.adjust(self.config(), saved, 90, 10_000, limited=False)["limit"], 4)
+
+    def test_only_work_held_by_the_limit_alone_raises_it(self):
+        config = queue.policy({"max_parallel": 3, "adaptive_parallel": {"min": 1, "max_memory_full_avg60": 4},
+                               "jobs": {BACKUP: {"lane": "a"}, AUDIT: {"lane": "a"}, IMPORT: {"lane": "b"}}})
+        self.host.memory = 100_000
+        for unit in (BACKUP, AUDIT):
+            self.request(config, 1000, unit)
+        self.tick(config, 1000)
+        self.assertEqual(capacity.read(self.directory).get("limit"), 1)
+        queue.set_paused(self.directory, config["jobs"], IMPORT, True, 1010)
+        self.request(config, 1010, IMPORT)
+        self.tick(config, 1015)
+        self.assertEqual(capacity.read(self.directory)["limit"], 1)
+        queue.set_paused(self.directory, config["jobs"], IMPORT, False, 1020)
+        self.tick(config, 1030)
+        self.assertEqual(capacity.read(self.directory)["limit"], 2)
+
+    def test_memory_kill_halves_once_even_when_the_outcome_is_ambiguous(self):
+        config = self.config()
+        row = {"finished_at": 1000, "last_run": {"finished_at": 1000, "result": "oom-kill",
+                                                 "classification": "ambiguous_effect"}}
+        (self.directory / "capacity.json").write_text('{"limit": 8}')
+        queue.tune(self.directory, config, {BACKUP: row}, {"memory_full_avg60": 0}, 1000, False)
+        self.assertEqual(capacity.read(self.directory)["limit"], 4)
+        # The next request is lost to a reboot. Its end is new, but the memory kill is not.
+        row["finished_at"] = 2000
+        queue.tune(self.directory, config, {BACKUP: row}, {"memory_full_avg60": 0}, 2000, False)
+        self.assertEqual(capacity.read(self.directory)["limit"], 4)
+
     def test_damaged_record_uses_the_safe_minimum_and_dispatch_continues(self):
-        (self.directory / "capacity.json").write_text("{broken")
-        self.assertEqual(capacity.current(self.directory, self.config()), 2)
+        for text in ("[" * 200_000, "{broken"):
+            (self.directory / "capacity.json").write_text(text)
+            self.assertEqual(capacity.current(self.directory, self.config()), 2)
         config = queue.policy({"max_parallel": 3, "adaptive_parallel": {"min": 1, "max_memory_full_avg60": 4},
                                "jobs": {BACKUP: {"lane": "a"}, AUDIT: {"lane": "b"}}})
         for unit in (BACKUP, AUDIT):
@@ -161,15 +219,20 @@ class Adaptive(Case):
 
 
 class Trials(Case):
+    def under(self, runs, identity):
+        return [{"policies": [identity], **r} for r in runs]
+
     def begin(self, runs=None, patch=None, **options):
         self.config = self.policy(memory_mib=400, priority=50)
-        self.seed(runs or [result(i * 100, wait=60) for i in range(10)])
+        runs = runs or [result(i * 100, wait=60) for i in range(10)]
+        self.seed(self.under(runs, trials.identity(self.config["jobs"][BACKUP])))
         return trials.start(self.directory, self.config, BACKUP, patch or {"priority": 80}, "test",
                             now=2000, **options)
 
     def finish(self, runs, now=9000):
         with queue.locked(self.directory) as (path, state):
-            state[BACKUP]["recent_runs"].extend(runs)
+            trial = trials.read(self.directory).get("current", {}).get(BACKUP, {})
+            state[BACKUP]["recent_runs"].extend(self.under(runs, trial.get("id")))
             queue.save(path, state)
         queue.tune(self.directory, self.config, state, {}, now, False)
         return trials.read(self.directory)
@@ -195,7 +258,8 @@ class Trials(Case):
             "no measured improvement": [result(2100 + i, wait=60) for i in range(10)],
             "fewer succeeded runs": [result(2100 + i, wait=1) for i in range(9)] + [result(2110, state="failed")],
             "fewer first attempt runs": [result(2100 + i, wait=1, attempts=2) for i in range(10)],
-            "memory kill during the trial": [result(2100, state="failed", classification="oom_kill")],
+            "memory kill during the trial": [result(2100, state="uncertain", result="oom-kill",
+                                                    classification="ambiguous_effect")],
             "more unsuccessful runs than the whole comparison window": [result(2100 + i, state="failed") for i in range(2)],
             "timing evidence missing": [result(2100 + i, wait=1, duration=None) for i in range(10)],
         }
@@ -216,6 +280,7 @@ class Trials(Case):
         self.config = self.policy(memory_mib=400, priority=60)
         self.assertEqual(self.live(), 60)
         self.assertEqual(self.finish([])["history"][-1]["status"], "cancelled")
+        self.seed(self.under([result(i) for i in range(10)], trials.identity(self.config["jobs"][BACKUP])))
         trials.start(self.directory, self.config, BACKUP, {"priority": 80}, "again", now=2000)
         self.assertEqual(trials.stop(self.directory, BACKUP, 2100)["status"], "stopped")
         self.assertEqual(self.live(), 60)
@@ -233,8 +298,9 @@ class Trials(Case):
     def test_damaged_trial_records_leave_dispatch_on_the_installed_policy(self):
         self.begin()
         good = json.loads((self.directory / "trials.json").read_text())
-        damaged = ["[", "[]", '{"current": 3}', json.dumps({"current": {BACKUP: 7}})]
-        for key, value in (("patch", {"locks": ["/x"]}), ("patch", {"priority": 900}), ("previous", None)):
+        damaged = ["[" * 200_000, "[", "[]", '{"current": 3}', json.dumps({"current": {BACKUP: 7}})]
+        for key, value in (("patch", {"locks": ["/x"]}), ("patch", {"priority": 900}), ("previous", None), ("baseline", {}), ("min_runs", "x"),
+                           ("status", "kept")):
             damaged.append(json.dumps({"current": {BACKUP: {**good["current"][BACKUP], key: value}}}))
         for text in damaged:
             with self.subTest(text=text[:60]):
@@ -249,12 +315,71 @@ class Trials(Case):
 
     def test_dispatch_uses_the_trial_value(self):
         config = queue.policy({"jobs": {BACKUP: {"priority": 10}, AUDIT: {"priority": 20}}})
-        self.seed([result(i, wait=60) for i in range(10)])
+        self.seed(self.under([result(i, wait=60) for i in range(10)], trials.identity(config["jobs"][BACKUP])))
         trials.start(self.directory, config, BACKUP, {"priority": 90}, "order", now=50)
         for unit in (AUDIT, BACKUP):
             self.request(config, 100, unit)
         self.tick(config, 101)
         self.assertEqual(self.host.starts, [BACKUP])
+
+
+    def test_one_damaged_trial_or_capacity_file_leaves_the_other_safeguards_working(self):
+        self.begin()
+        data = json.loads((self.directory / "trials.json").read_text())
+        data["current"] = {AUDIT: {"status": "active"}, **data["current"]}
+        (self.directory / "trials.json").write_text(json.dumps(data))
+        self.config = {**self.config, "max_parallel": 8, "adaptive_parallel": {"min": 2, "max_memory_full_avg60": 5}}
+        (self.directory / "capacity.json").write_text('{"limit": 8, "changes": [1]}')
+        with queue.locked(self.directory) as (_, state):
+            pass
+        trial = data["current"][BACKUP]["id"]
+        state[BACKUP]["recent_runs"] += self.under([result(2100, state="failed", result="oom-kill")], trial)
+        queue.tune(self.directory, self.config, state, {"memory_full_avg60": 50}, 9000, False)
+        self.assertEqual(trials.read(self.directory)["history"][-1]["status"], "reverted")
+        self.assertEqual(capacity.read(self.directory)["limit"], 4)
+        advise.recommend(self.config, state, saved_capacity=capacity.read(self.directory),
+                         current_trials=trials.read(self.directory)["current"])
+
+    def test_recovery_from_a_bad_trial_is_not_an_improvement(self):
+        self.begin()
+        self.assertEqual(self.finish([result(2100 + i, wait=300) for i in range(10)])["history"][-1]["status"], "reverted")
+        start = lambda: trials.start(self.directory, self.config, BACKUP, {"cooldown_seconds": 901}, "no-op", now=9100)
+        self.assertEqual(start()["baseline"]["mean_wait_seconds"], 60)
+        data = self.finish([result(9200 + i, wait=60) for i in range(10)])
+        self.assertEqual(data["history"][-1]["outcome"], "no measured improvement")
+        self.config = self.policy(memory_mib=500, priority=50)
+        with self.assertRaisesRegex(ValueError, "found 0"):
+            start()
+
+    def test_a_request_that_saw_two_policies_counts_for_neither(self):
+        self.config = self.policy(memory_mib=400, priority=50)
+        installed = trials.identity(self.config["jobs"][BACKUP])
+        self.seed(self.under([result(i) for i in range(10)], installed))
+        self.request(self.config, 1000)
+        self.tick(self.config, 1001)
+        trial = trials.start(self.directory, self.config, BACKUP, {"priority": 80}, "test", now=1002)
+        self.host.finish(BACKUP)
+        row = self.tick(self.config, 1050)[BACKUP]
+        self.assertEqual(row["recent_runs"][-1]["policies"], [installed, trial["id"]])
+        self.assertEqual(trials.results(trial, row["recent_runs"]), [])
+        self.request(self.config, 1100)
+        self.tick(self.config, 1101)
+        self.host.finish(BACKUP)
+        row = self.tick(self.config, 1150)[BACKUP]
+        self.assertEqual(len(trials.results(trial, row["recent_runs"])), 1)
+
+    def test_the_job_reads_the_batch_under_trial(self):
+        policy = {"jobs": {BACKUP: {"batch": {"min": 10, "max": 10, "target_seconds": 60}}}}
+        config = queue.policy(policy)
+        self.seed(self.under([result(i) for i in range(10)], trials.identity(config["jobs"][BACKUP])))
+        trials.start(self.directory, config, BACKUP, {"batch": {"min": 50, "max": 100, "target_seconds": 60}}, "test", now=50)
+        installed = self.directory / "policy.json"
+        installed.write_text(json.dumps(policy))
+        printed = io.StringIO()
+        command = ["jobmarshal", "--config", str(installed), "--state-dir", str(self.directory), "batch-size", BACKUP]
+        with contextlib.redirect_stdout(printed), patch("sys.argv", command):
+            code = main()
+        self.assertEqual((code, printed.getvalue().strip()), (0, "50"))
 
 
 class Advice(Case):
