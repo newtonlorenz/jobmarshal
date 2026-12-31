@@ -103,6 +103,8 @@ Check application progress and outputs independently.
 A decision with `coalesced: true` records a submission that joined existing
 work. Its `at` is the submission time. Its state, request time and attempt
 belong to the original work. Count the submission once by sequence and
-never treat it as another dispatch. Bursts consume log capacity faster.
+never treat it as another dispatch. First-attempt events retain the owner's
+dispatch time in `first_start`. After a gap, the agent leaves the wait unknown
+if neither the events nor the live snapshot establish that time. Bursts consume log capacity faster.
 Use `jobmarshal trail export.service --classification coalesced` to inspect
 merged requests. Check for log gaps before assigning scheduled outcomes.

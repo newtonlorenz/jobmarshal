@@ -48,8 +48,14 @@ def ingest(series, row, now):
                          "partial": requested is None and (gap or state != "queued")})
         run = runs[-1]
         run.update(state=state, attempts=event["attempt"])
-        if state == "starting" and event["attempt"] == 1:
-            run.setdefault("first_start", event["at"])
+        # After rotation a repeated starting state can be a later observation.
+        # Only a contiguous transition or explicit owner timestamp proves dispatch.
+        if event["attempt"] == 1:
+            start = event.get("first_start")
+            if start is None and state == "starting" and not gap and not event.get("coalesced"):
+                start = event["at"]
+            if type(start) is int and run["requested_at"] <= start <= event["at"]:
+                run.setdefault("first_start", start)
         if state in CLOSED:
             run["finished_at"] = event["at"]
             run["verification"] = event.get("verification")

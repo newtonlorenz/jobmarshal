@@ -203,6 +203,36 @@ class History(unittest.TestCase):
         self.assertIsNone(daily["previous_7_days"]["success_fraction"])
         self.assertIsNone(daily["previous_7_days"]["outstanding"])
 
+    def test_merged_trigger_after_rotation_is_not_a_dispatch_timestamp(self):
+        # The owner finished before the snapshot, so its live started_at is gone.
+        owner = self.now - 200
+        self.row["events"] = [
+            {"sequence": 60, "state": "starting", "at": owner + 80, "attempt": 1,
+             "requested_at": owner, "coalesced": True},
+            {"sequence": 61, "state": "succeeded", "at": owner + 90, "attempt": 1,
+             "requested_at": owner, "verification": "verified"},
+            {"sequence": 62, "state": "queued", "at": self.now, "attempt": 0,
+             "requested_at": self.now},
+        ]
+        current = self.observe()["last_7_days"]
+        self.assertEqual((current["requests"], current["verified"]), (2, 1))
+        self.assertIsNone(current["max_first_wait_seconds"])
+
+    def test_rotated_merged_event_preserves_owner_wait(self):
+        from jobmarshal import queue
+        owner = self.now - 200
+        self.row.update(state="starting", attempts=1, requested_at=owner, started_at=owner + 7)
+        for offset in range(80, 120):
+            queue.record(self.job["unit"], self.row, owner + offset, coalesced=True)
+        self.row.update(state="succeeded", finished_at=owner + 130)
+        queue.record(self.job["unit"], self.row, owner + 130)
+        self.row.update(queue.new_request(self.row, self.now))
+        self.row.pop("started_at")
+        queue.record(self.job["unit"], self.row, self.now)
+        current = self.observe()["last_7_days"]
+        self.assertEqual(current["max_first_wait_seconds"], 7)
+        self.assertEqual((current["requests"], current["succeeded"]), (2, 1))
+
     def test_rollover_preserves_request_identity_for_continuing_and_replaced_holds(self):
         self.row.update(requested_at=self.now - 200, attempts=0)
         self.append("queued", -200)
