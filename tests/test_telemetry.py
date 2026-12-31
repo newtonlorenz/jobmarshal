@@ -103,6 +103,34 @@ class Journal(unittest.TestCase):
         snapshot["jobs"] = []
         self.assertEqual(telemetry.watch(snapshot, [UNIT], prior)[UNIT]["status"], "missing")
 
+    def test_single_clean_cycle_requires_exact_process_and_both_manager_events(self):
+        old, new = "a" * 32, "b" * 32
+        service = self.job["systemd"] = dict(ActiveState="active", SubState="running", Restart="always",
+                                             NRestarts="5", InvocationID=new, ExecMainStartTimestampMonotonic="456")
+        prior = {UNIT: dict(checked_at=NOW - 90, active=True, invocation=old, restarts="4", start="123")}
+        start = event(telemetry.UNIT_STARTED, 10, JOB_TYPE="start", JOB_RESULT="done", INVOCATION_ID=new)
+        stop = event(telemetry.UNIT_SUCCEEDED, 25, INVOCATION_ID=old)
+        snapshot = self.snapshot(activations=started(10))
+
+        def status(records):
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=records)) as run:
+                snapshot["clean_restarts"] = telemetry.clean_restarts([self.job], NOW)
+                self.assertIn("UNIT=" + UNIT, run.call_args.args[0])
+                self.assertIn("_PID=1", run.call_args.args[0])
+            return telemetry.watch(snapshot, [UNIT], prior)[UNIT]["status"]
+
+        self.assertEqual(status(start + stop), "clean_restart")
+        for records in (start, stop, start + failed(20) + stop, start + stop + b"bad record",
+                        start + stop.replace(old.encode(), b"c" * 32)):
+            self.assertEqual(status(records), "restarted")
+        service.update(NRestarts="6")
+        self.assertEqual(status(start + stop), "restarted")
+        service.update(NRestarts="5")
+        snapshot["journal"]["coverage"] = "partial"
+        self.assertEqual(status(start + stop), "restarted")
+        snapshot = self.snapshot(failed(45), started(10))
+        self.assertEqual(status(start + stop), "restarted")
+
     def test_restarting_daemon_with_no_timer_is_visible_between_failures(self):
         self.job.update(managed=False, timers=[], state="running")
         service = self.job["systemd"] = {"Restart": "always", "NRestarts": "2"}

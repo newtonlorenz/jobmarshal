@@ -9,7 +9,7 @@ from . import planning, queue, systemd, telemetry
 
 TIMER_PROPERTIES = ("Id", "Description", "Unit", "ActiveState", "UnitFileState",
                     "TimersCalendar", "TimersMonotonic", "RandomizedDelayUSec")
-SERVICE_PROPERTIES = (*systemd.PROPERTIES, "Description", "Transient", "ExecMainStartTimestamp", "ExecMainExitTimestamp")
+SERVICE_PROPERTIES = (*systemd.PROPERTIES, "InvocationID", "Description", "Transient", "ExecMainStartTimestamp", "ExecMainExitTimestamp")
 SCHEDULE = re.compile(r"{ (On\w+?)=(.*?) ; next_elapse=")
 TIMER_REQUEST = "jobmarshal-request@"
 
@@ -100,6 +100,7 @@ def collect(directory, config, now=None, *, include_journal=True):
             "jobs": jobs, "max_parallel": config["max_parallel"]}
     if include_journal:
         data.update(telemetry.collect(jobs, now))
+        data["clean_restarts"] = telemetry.clean_restarts(jobs, now)
         with queue.locked(directory, "shadow") as (_, summary):
             data["shadow_summary"] = summary
     return data

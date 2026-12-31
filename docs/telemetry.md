@@ -80,3 +80,19 @@ request. A failed transfer preserves the last good cursor and live advice,
 reports `decision_history_unavailable` and exits 1. Check `gap_at` and
 coverage before treating a cohort as complete. A replaced queue requires
 a new operator history after checking the cause.
+
+
+## Daemon cycles
+
+Use `agent-check --watch reader.service --history DIR` to compare process
+observations. For running services with `Restart=always` or `on-success` and
+a restart counter, inventory also reads up to 1,025 recent PID 1 records
+scoped to those services. The optional query times out after five seconds
+and is skipped above 128 candidates.
+
+A single counter increment can be reported as `clean_restart` only when
+the prior invocation deactivated successfully, the current invocation
+started afterwards and both identities match the observations. Partial
+coverage, missing evidence, intervening failures and multiple restarts
+keep the restart warning. A clean cycle resets the stability period.
+Check application progress and outputs independently.

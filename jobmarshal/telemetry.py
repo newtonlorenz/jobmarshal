@@ -2,12 +2,14 @@
 
 from io import BytesIO
 import json
+import re
 import subprocess
 
 
 # The manager can emit both UNIT_FAILED and a failed start job for one
 # attempt. Count only UNIT_FAILED, including failures after a daemon starts.
 UNIT_FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
+UNIT_SUCCEEDED = "7ad2d189f7e94e70a38c781354912448"
 UNIT_STARTED = "39f53479d3a045ac8e11786248231fbf"
 LIMITS = {UNIT_FAILED: 4096, UNIT_STARTED: 20480}
 DAY = 86400
@@ -180,6 +182,56 @@ def issues(snapshot):
     return problems
 
 
+def clean_restarts(jobs, now):
+    """Match the latest successful deactivation and subsequent start for cycling daemons."""
+    candidates = {job["unit"] for job in jobs
+                  if job.get("systemd", {}).get("Restart") in ("always", "on-success")
+                  and job["systemd"].get("SubState") == "running"
+                  and job["systemd"].get("NRestarts") not in (None, "", "0")}
+    if not candidates or len(candidates) > 128:
+        return {}
+    command = (
+        "journalctl", "--system", "--no-pager", "--quiet", "--reverse", "--output=json",
+        "--output-fields=MESSAGE_ID,UNIT,INVOCATION_ID,JOB_TYPE,JOB_RESULT", "--lines=1025",
+        f"--since=@{now - DAY}", f"--until=@{now}", "_PID=1",
+        f"MESSAGE_ID={UNIT_SUCCEEDED}", f"MESSAGE_ID={UNIT_FAILED}", f"MESSAGE_ID={UNIT_STARTED}",
+        *(f"UNIT={name}" for name in sorted(candidates)),
+    )
+    pairs = {}
+    try:
+        records = subprocess.run(command, check=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=5).stdout
+        for line in BytesIO(records):
+            entry = json.loads(line)
+            name = entry["UNIT"]
+            if name not in candidates:
+                continue
+            pair = pairs.setdefault(name, [])
+            if len(pair) < 2:
+                pair.append(entry)
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        return {}
+    found = {}
+    for name, pair in pairs.items():
+        if len(pair) != 2:
+            continue
+        start, stop = pair
+        if (start.get("MESSAGE_ID") != UNIT_STARTED or start.get("JOB_TYPE") != "start"
+                or start.get("JOB_RESULT") != "done" or stop.get("MESSAGE_ID") != UNIT_SUCCEEDED):
+            continue
+        old, new = stop.get("INVOCATION_ID"), start.get("INVOCATION_ID")
+        if old == new or not all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (old, new)):
+            continue
+        try:
+            ended = int(stop["__REALTIME_TIMESTAMP"]) // 1_000_000
+            began = int(start["__REALTIME_TIMESTAMP"]) // 1_000_000
+        except (KeyError, TypeError, ValueError):
+            continue
+        if now - DAY <= ended <= began <= now:
+            found[name] = {"previous": old, "current": new, "ended_at": ended, "started_at": began}
+    return found
+
+
 def watch(snapshot, units, previous):
     """Compare process observations. A stable process alone cannot prove workload progress."""
     now = snapshot["checked_at"]
@@ -194,7 +246,9 @@ def watch(snapshot, units, previous):
         if old.get("checked_at", 0) > now:
             raise ValueError("out-of-order daemon observation")
         active = row.get("ActiveState") == "active" and row.get("SubState") == "running"
-        changed = bool(old and (old.get("start") != start or old.get("restarts") != restarts))
+        invocation = row.get("InvocationID")
+        changed = bool(old and (old.get("start") != start or old.get("restarts") != restarts
+                                or (old.get("invocation") and old["invocation"] != invocation)))
         recent = stats.get("last_failure_at")
         failed_between = bool(old and recent and recent > old["checked_at"])
         status = "missing" if not row else "inactive"
@@ -202,11 +256,20 @@ def watch(snapshot, units, previous):
             status = "observing"
             if changed or failed_between:
                 status = "restarted"
+                proof = snapshot.get("clean_restarts", {}).get(unit)
+                prior_count = str(old.get("restarts"))
+                if (proof and old.get("active") and not failed_between
+                        and snapshot.get("journal", {}).get("coverage") == "sampled"
+                        and old.get("invocation") == proof["previous"] and invocation == proof["current"]
+                        and old["checked_at"] < proof["ended_at"] <= proof["started_at"] <= now
+                        and prior_count.isdecimal() and len(prior_count) <= 10
+                        and str(int(prior_count) + 1) == str(restarts)):
+                    status = "clean_restart"
             elif (old.get("active") and start and start != "0"
                   and now - old.get("since", now) >= GRACE):
                 status = "stable_process"
         since = old.get("since", now) if old.get("active") and active and not changed and not failed_between else now
         reports[unit] = {"checked_at": now, "active": active, "status": status, "since": since,
-                         "start": start, "restarts": restarts, "last_failure_at": recent,
+                         "start": start, "invocation": invocation, "restarts": restarts, "last_failure_at": recent,
                          "failure_count": stats.get("failures", 0), "workload_progress": "unverified"}
     return reports
