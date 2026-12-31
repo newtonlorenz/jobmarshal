@@ -103,10 +103,12 @@ def summarise(report):
         raise ValueError("one request cannot fulfil multiple slots")
     waits = measures([r for r in runs if r["attempts"]], "first_wait_seconds")
     completion = measures(runs, "completion_delay_seconds")
+    exits = measures(runs, "exit_delay_seconds")
     costs = measures(rows, "cost_usd")
     pressure = measures(rows, "memory_full_avg60", 100)
     for field, measured, expected in (
         ("queue_wait", len(waits), sum(r["attempts"] > 0 for r in runs)),
+        ("service_exit", len(exits), len(runs)),
         ("completion_delay", len(completion), len(runs)),
         ("cost", len(costs), len(rows)),
         ("pressure", len(pressure), len(rows)),
@@ -115,6 +117,10 @@ def summarise(report):
             gaps.append("incomplete_" + field)
     for run in runs:
         delay, wait = run.get("completion_delay_seconds"), run.get("first_wait_seconds")
+        exit_delay = run.get("exit_delay_seconds")
+        if exit_delay is not None and (exit_delay < run["requested_at"] - run["slot"] + (wait or 0)
+                                       or (delay is not None and exit_delay > delay)):
+            raise ValueError("exit outside the observed execution window")
         if delay is not None and delay < run["requested_at"] - run["slot"] + (wait or 0):
             raise ValueError("completion predates request or first start")
     spend = math.fsum(costs) if len(costs) == len(rows) else None
@@ -129,6 +135,9 @@ def summarise(report):
         "retries": sum(max(0, r["attempts"] - 1) for r in runs),
         "wait_samples": len(waits),
         "wait_p50_seconds": percentile(waits, 50), "wait_p95_seconds": percentile(waits, 95),
+        "exit_samples": len(exits),
+        "exit_mean_seconds": math.fsum(exits) / len(exits) if exits else None,
+        "exit_p95_seconds": percentile(exits, 95),
         "completion_p95_seconds": percentile(completion, 95),
         "cost_usd": spend, "usd_per_verified": spend / verified if verified and spend is not None else None,
         "max_memory_full_avg60": max(pressure, default=None), "gaps": gaps,
@@ -169,7 +178,7 @@ def compare(before, after):
             if b["counts"].get(field, 0) > a["counts"].get(field, 0):
                 regressions.append(field)
         for field in ("late", "retries", "wait_p50_seconds", "wait_p95_seconds", "completion_p95_seconds",
-                      "cost_usd", "usd_per_verified", "usd_per_committed", "max_memory_full_avg60"):
+                      "exit_mean_seconds", "exit_p95_seconds", "cost_usd", "usd_per_verified", "usd_per_committed", "max_memory_full_avg60"):
             if a[field] is not None and b[field] is not None and b[field] > a[field]:
                 regressions.append(field)
         if a["gaps"] or b["gaps"]:

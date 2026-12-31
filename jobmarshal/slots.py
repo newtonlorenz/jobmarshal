@@ -57,6 +57,11 @@ def _requests(unit, events, now, first_slot):
             current.setdefault("first_wait_seconds", at - requested)
         if state in {"succeeded", "failed", "deferred", "cancelled"}:
             current["finished_at"] = at
+            # The dispatcher may observe a terminal result several ticks later.
+            completed = event.get("completed_at")
+            first_start = requested + current.get("first_wait_seconds", 0)
+            if type(completed) is int and first_start <= completed <= at:
+                current["completed_at"] = completed
         if state == "succeeded":
             if not attempt or "first_wait_seconds" not in current:
                 current["status"] = "unknown"
@@ -143,6 +148,9 @@ def reconcile(unit, expected, events, now, *, grace_seconds=30, submissions=None
             row["late"] = match[0] - slot > grace_seconds
             if "finished_at" in row:
                 row["completion_delay_seconds"] = row["finished_at"] - slot
+            if "completed_at" in row:
+                row["exit_delay_seconds"] = row["completed_at"] - slot
+                row["observation_lag_seconds"] = row["finished_at"] - row["completed_at"]
             row["retries"] = max(0, row["attempts"] - 1)
         rows.append({**row, "status": status})
     counts = Counter(row["status"] for row in rows)

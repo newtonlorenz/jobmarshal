@@ -37,7 +37,12 @@ Only use this mode with evidence the service was managed throughout.
 
 A late submission arrived strictly after the grace period. First wait
 starts at queue submission. Completion delay ends when the dispatcher
-records the outcome. Retries stay with their original request. Only
+records the outcome. `exit_delay_seconds` ends at the earlier systemd exit
+estimated from the boot clock, rounded down to whole Unix seconds.
+`observation_lag_seconds` measures the gap. A missing or inconsistent exit
+timestamp leaves both fields absent. Scorecards report exit sample count,
+mean and p95 separately and withhold gains when exit evidence is incomplete.
+Retries stay with their original request. Only
 `verified` counts towards verified output, never a successful exit alone.
 Future slots and unobserved slots within grace are excluded from
 `verified_fraction`. Unknown, coalesced and unresolved slots stay in its

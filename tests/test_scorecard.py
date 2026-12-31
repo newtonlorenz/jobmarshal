@@ -21,6 +21,7 @@ def window(start, outcomes=("verified", "verified", "verified"), *, host="worker
         for state, attempt, at in (("queued", 0, t), ("starting", 1, t + i + 1), (terminal, 1, t + 10)):
             events.append({"at": at, "attempt": attempt, "state": state, "unit": UNIT, "requested_at": t,
                            "sequence": len(events) + 1, "verification": "verified" if outcome == "no_work" else outcome})
+        events[-1]["completed_at"] = t + 7
         if outcome in {"verified", "no_work"}:
             events[-1].update(work_status="no_work" if outcome == "no_work" else "complete",
                               committed=0 if outcome == "no_work" else 10)
@@ -52,6 +53,17 @@ class Scorecard(unittest.TestCase):
         self.assertEqual(row["after"]["first_attempt_verified"], 3)
         self.assertEqual(scorecard.percentile(range(1, 21), 95), 19)
         self.assertIsNone(scorecard.percentile([], 95))
+
+    def test_service_exit_is_separate_from_dispatcher_observation(self):
+        self.assertEqual(self.after["slots"][0]["observation_lag_seconds"], 3)
+        self.assertEqual(self.comparison()["after"]["exit_mean_seconds"], 7)
+        self.after["slots"][0]["exit_delay_seconds"] = 9
+        self.assertIn("exit_p95_seconds", self.comparison()["regressions"])
+        del self.after["slots"][0]["exit_delay_seconds"]
+        self.assertEqual(self.comparison()["verdict"], "incomplete")
+        self.after["slots"][0]["exit_delay_seconds"] = 11
+        with self.assertRaises(ValueError):
+            self.comparison()
 
     def test_empty_success_is_visible_but_cannot_create_a_gain(self):
         self.after = window(86400, ("verified", "no_work", "verified"))
