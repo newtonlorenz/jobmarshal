@@ -1,5 +1,8 @@
 """Private operator-side request cohorts and host-side daily counters."""
 
+import subprocess
+import time
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 from . import queue
@@ -107,8 +110,40 @@ def daily_windows(days, now):
     return result
 
 
-def observe(directory, snapshot):
+def catch_up(series, job, now, read, deadline):
+    """Read only up to the observed tail, even as another tick commits."""
+    log_id = job["queue"].get("log_id")
+    if series.get("log_id") and log_id != series["log_id"]:
+        raise ValueError("decision log replaced")
+    if log_id:
+        series["log_id"] = log_id
+    tail = job["queue"].get("events", [])
+    cursor = series.get("cursor", 0)
+    if not tail or cursor + 1 >= tail[0]["sequence"]:
+        return
+    through = tail[0]["sequence"] - 1
+    while cursor < through:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("decision catch-up budget exhausted")
+        page = read(job["unit"], cursor, through)
+        if log_id != page.get("log_id"):
+            raise ValueError("decision log replaced")
+        events = page["events"]
+        if page["through"] != through or (not events and page["more"]):
+            raise ValueError("invalid decision page")
+        for event in events:
+            if event["unit"] != job["unit"] or not cursor < event["sequence"] <= through:
+                raise ValueError("unexpected decision sequence")
+            cursor = event["sequence"]
+        if events:
+            ingest(series, {"events": events}, now)
+        if not page["more"]:
+            break
+
+
+def observe(directory, snapshot, read_decisions=None):
     now = snapshot["checked_at"]
+    deadline = time.monotonic() + 60
     with queue.locked(directory, "history") as (path, data):
         host = data.setdefault(snapshot["host"], {})
         summaries = {}
@@ -118,6 +153,18 @@ def observe(directory, snapshot):
             series = host.setdefault(job["unit"], {"since": now, "runs": []})
             if now < series.get("checked_at", 0):
                 raise ValueError("out-of-order inventory")
+            if read_decisions:
+                # A failed remote page must not advance the durable observer cursor.
+                working = deepcopy(series)
+                try:
+                    catch_up(working, job, now, read_decisions, deadline)
+                except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+                    summaries[job["unit"]] = {
+                        "full_coverage": False, "error": "decision history unavailable",
+                        "daily_windows": daily_windows(job["queue"].get("daily", {}), now),
+                    }
+                    continue
+                host[job["unit"]] = series = working
             ingest(series, job["queue"], now)
             series["checked_at"] = now
             runs = series["runs"]

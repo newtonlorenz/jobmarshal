@@ -59,6 +59,9 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
         issues.append({"unit": unit, "problem": "expected_job_unmanaged"})
     for unit, job in sorted(managed.items()):
         row = job["queue"]
+        if row.get("log_error"):
+            issues.append({"unit": unit, "problem": "decision_log_unavailable",
+                           "guidance": "Check free space and decision storage. Do not replay the workload."})
         if not job["systemd"] or not systemd.managed(job["systemd"]):
             issues.append({"unit": unit, "problem": "incompatible_service"})
         if job["state"] == "failed" and row.get("state", "idle") in {"idle", "succeeded"}:

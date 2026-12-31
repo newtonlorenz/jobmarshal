@@ -8,20 +8,22 @@ uses real file locks and durable state in disposable directories, with fake unit
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
 import os
 import random
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from jobmarshal import history, queue
 
 if __package__:
-    from .test_queue import BACKUP, Host
+    from .test_queue import AUDIT, BACKUP, Host
 else:
-    from test_queue import BACKUP, Host
+    from test_queue import AUDIT, BACKUP, Host
 
 
 SCALE = int(os.environ.get("JOBMARSHAL_STRESS_SCALE", "1"))
@@ -160,6 +162,109 @@ class Stress(unittest.TestCase):
         self.assertEqual(windows["last_7_days"]["requests"], burst + 6)
         self.assertEqual(windows["last_7_days"]["success_fraction"], 1.0)
         self.assertEqual(windows["previous_7_days"]["requests"], 7)
+
+    def test_offline_observer_recovers_paged_decisions_across_processes(self):
+        config = queue.policy({"jobs": {BACKUP: {}, AUDIT: {}}})
+        start = int(time.time()) - 86400
+        operator = self.directory / "operator"
+
+        def snapshot(now, row):
+            return {"host": "worker", "checked_at": now,
+                    "jobs": [{"managed": True, "unit": BACKUP, "queue": row}]}
+
+        first = queue.request(self.directory, config["jobs"], BACKUP, start)
+        history.observe(operator, snapshot(start, first))
+        for slot in range(72):
+            now = start + slot * 300
+            if slot:
+                queue.request(self.directory, config["jobs"], BACKUP, now)
+            queue.set_paused(self.directory, config["jobs"], AUDIT, slot % 2 == 0, now)
+            queue.tick(self.directory, config, now + 1, self.host)
+            self.host.finish(BACKUP, duration=5)
+            row = queue.tick(self.directory, config, now + 6, self.host)[BACKUP]
+
+        end = row["events"][-1]["sequence"]
+        self.assertGreater(end, 256)
+        # A new request between inventory and catch-up belongs to the next observation.
+        queue.request(self.directory, config["jobs"], BACKUP, now + 300)
+        page = json.loads(subprocess.check_output(
+            [sys.executable, "-m", "jobmarshal", "--state-dir", str(self.directory), "decisions", BACKUP,
+             "--through", str(end), "--limit", "53"], cwd=Path(__file__).resolve().parents[1], timeout=15))
+        events = []
+        while True:
+            self.assertFalse(page["gap"])
+            self.assertEqual(page["through"], end)
+            self.assertTrue(0 < len(page["events"]) <= 53)
+            events.extend(page["events"])
+            self.assertLessEqual(len(events), end)
+            if not page["more"]:
+                break
+            page = queue.decisions(self.directory, BACKUP, after=events[-1]["sequence"], through=end, limit=53)
+        self.assertEqual({event["unit"] for event in events}, {BACKUP})
+        self.assertEqual([event["sequence"] for event in events], list(range(1, end + 1)))
+
+        def read(unit, after, through):
+            return queue.decisions(self.directory, unit, after=after, through=through, limit=53)
+
+        def replaced(unit, after, through):
+            return {**read(unit, after, through), "log_id": "unrelated"}
+
+        def disconnected(unit, after, through):
+            if after > 1:
+                raise TimeoutError
+            return read(unit, after, through)
+
+        for broken in (replaced, disconnected):
+            bad = history.observe(operator, snapshot(now + 6, row), read_decisions=broken)[BACKUP]
+            self.assertFalse(bad["full_coverage"])
+            self.assertIn("error", bad)
+
+        for _ in range(2):
+            report = history.observe(operator, snapshot(now + 6, row), read_decisions=read)[BACKUP]
+            self.assertIsNone(report["gap_at"])
+            self.assertEqual(report["last_7_days"]["requests"], 72)
+            self.assertEqual(report["last_7_days"]["succeeded"], 72)
+
+    def test_unavailable_decision_log_preserves_dispatch_and_reports_a_gap(self):
+        (self.directory / "decisions").touch()
+        config = queue.policy({"jobs": {BACKUP: {}}})
+        start = int(time.time()) - 120
+        for slot in range(12):
+            now = start + slot * 10
+            queue.request(self.directory, config["jobs"], BACKUP, now)
+            queue.tick(self.directory, config, now + 1, self.host)
+            self.host.finish(BACKUP, duration=5)
+            row = queue.tick(self.directory, config, now + 6, self.host)[BACKUP]
+        self.assertEqual(self.host.starts, [BACKUP] * 12)
+        self.assertEqual(row["totals"]["succeeded"], 12)
+        self.assertTrue(row["log_error"])
+        page = queue.decisions(self.directory, BACKUP)
+        self.assertTrue(page["gap"])
+        self.assertEqual(page["events"], queue.feedback(self.directory))
+
+    def test_corrupt_segment_recovers_from_live_tail_and_expired_segments_rotate(self):
+        jobs = {BACKUP: {}}
+        now = int(time.time())
+        for i in range(90):
+            queue.set_paused(self.directory, jobs, BACKUP, i % 2 == 0, now + i)
+        block, = (self.directory / "decisions").glob("*/*.gz")
+        orphan = block.with_name(".decision-interrupted")
+        orphan.write_bytes(b"partial")
+        block.write_bytes(b"corrupt")
+        for i in range(90, 220):
+            row = queue.set_paused(self.directory, jobs, BACKUP, i % 2 == 0, now + i)
+        self.assertFalse(row.get("log_error"))
+        self.assertFalse(orphan.exists())
+        page = queue.decisions(self.directory, BACKUP)
+        self.assertTrue(page["gap"])
+        self.assertLess(page["events"][0]["sequence"], 90)
+        self.assertEqual(page["events"][-1]["sequence"], 220)
+        self.assertFalse(queue.decisions(self.directory, BACKUP, after=90)["gap"])
+        old = now - 31 * 86400
+        os.utime(block, (old, old))
+        self.assertEqual(len(queue.decisions(self.directory, BACKUP)["events"]), 32)
+        queue.set_paused(self.directory, jobs, BACKUP, True, now + 2 * 86400)
+        self.assertFalse(block.exists())
 
     def test_seeded_mixed_demand_respects_capacity_and_drains(self):
         rng = random.Random(9246)

@@ -15,16 +15,16 @@ existing service under its configured account and resource limits.
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.6.1).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.7.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.6.1
-curl -fLO "$base/jobmarshal-0.6.1.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.7.0
+curl -fLO "$base/jobmarshal-0.7.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.6.1.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.6.1.tgz
+grep '  jobmarshal-0.7.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.7.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -191,9 +191,13 @@ and use SSH for remote hosts.
 `sudo jobmarshal feedback --limit 50` returns the latest admission decisions
 as JSON for a local watchdog, runbook agent or SSH consumer. Events describe
 queueing, holds, dispatch, retry, pause and completion. Deduplicate using
-the service name and its `sequence` counter from the same host. The last 32
-changes per service are retained. The feed runs no callback and makes no
-network calls.
+the service name and its `sequence` counter from the same host. The queue carries the last 32
+changes per service. The feed runs no callback and makes no network calls.
+
+For older decisions, run `sudo jobmarshal decisions example-backup.service`.
+The [private decision log](docs/telemetry.md#decision-history) rotates
+automatically. Use its sequence cursor to page forward. The agent catches up
+from this log when a busy job has rolled past its live feed.
 
 `report` and the dashboard also keep the last completed run's result, queue
 wait and measured runtime while a new request waits. An agent can use these
@@ -257,8 +261,8 @@ jobs. A populated date alone cannot establish that every scheduled trigger
 arrived. Compare the same service and schedule across both windows.
 
 The operator keeps compact local records for 14 days plus the latest request.
-No job logs, commands or secrets are collected. Sample often enough to see
-at least one overlapping event in the 32-event feed. Check `gap_at` and
+No job logs, commands or secrets are collected. With pre-0.7 hosts, sample often
+enough to see at least one overlapping event in the 32-event feed. Check `gap_at` and
 `full_coverage` before comparing windows. A reset or reordered snapshot can
 return exit 2. Preserve the old directory and start a fresh history after
 confirming a host replacement.

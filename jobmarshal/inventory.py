@@ -96,7 +96,7 @@ def collect(directory, config, now=None, *, include_journal=True):
             "systemd": {key: value for key, value in row.items() if key != "Description"},
         })
     apply_predictions(config, jobs, snapshot, schedule, now)
-    data = {"host": socket.gethostname(), "checked_at": now, "resources": snapshot["resources"],
+    data = {"decision_log": 1, "host": socket.gethostname(), "checked_at": now, "resources": snapshot["resources"],
             "jobs": jobs, "max_parallel": config["max_parallel"]}
     if include_journal:
         data.update(telemetry.collect(jobs, now))

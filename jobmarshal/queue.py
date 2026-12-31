@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import outcomes, planning, systemd
+from . import logbook, outcomes, planning, systemd
 
 
 UNIT = re.compile(r"[a-zA-Z0-9_.@:-]+\.(?:service|scope|timer)")
@@ -130,6 +130,21 @@ def locked(directory, name="queue"):
         yield path, state
 
 
+@contextmanager
+def updating(directory, now):
+    with locked(directory) as (path, state):
+        for unit, row in state.items():
+            logbook.archive(directory, unit, row, now)
+        yield path, state
+
+
+def decisions(directory, unit, after=0, through=None, limit=200):
+    with locked(directory) as (_, state):
+        if unit not in state:
+            raise ValueError("unknown service")
+        return logbook.page(directory, unit, state[unit], after, through, limit)
+
+
 def record(unit, row, now):
     events = row.setdefault("events", [])
     event = {
@@ -170,7 +185,8 @@ def count(row, key, amount=1):
 
 
 def new_request(row, now):
-    kept = ("paused", "last_run", "events", "successful_durations", "consecutive_failures",
+    kept = ("log_id", "log_cleanup", "logged_through", "log_error", "paused", "last_run", "events",
+            "successful_durations", "consecutive_failures",
             "cooldown_until", "recent_peaks", "peak_observed_at", "batch_size", "totals", "daily")
     request = {"state": "queued", "requested_at": now, "attempts": 0,
                **{key: row[key] for key in kept if key in row}}
@@ -181,7 +197,7 @@ def new_request(row, now):
 def request(directory, jobs, unit, now, resolve=False):
     if unit not in jobs:
         raise ValueError(f"service is not managed: {unit}")
-    with locked(directory) as (path, state):
+    with updating(directory, now) as (path, state):
         row = state.get(unit)
         if resolve and (not row or row["state"] != "uncertain"):
             raise ValueError(f"service has no uncertain dispatch: {unit}")
@@ -198,13 +214,14 @@ def request(directory, jobs, unit, now, resolve=False):
 def set_paused(directory, jobs, unit, paused, now=None):
     if unit not in jobs:
         raise ValueError(f"service is not managed: {unit}")
-    with locked(directory) as (path, state):
+    now = int(time.time()) if now is None else now
+    with updating(directory, now) as (path, state):
         row = state.setdefault(unit, {"state": "idle"})
         if paused:
             row["paused"] = True
         else:
             row.pop("paused", None)
-        record(unit, row, int(time.time()) if now is None else now)
+        record(unit, row, now)
         save(path, state)
         return row
 
@@ -387,7 +404,7 @@ def check_removed(state, jobs, backend, boot_id, now):
 
 
 def tick(directory, config, now, backend=systemd):
-    with locked(directory) as (path, state):
+    with updating(directory, now) as (path, state):
         units, resources = sample(config, backend, observe=False)
         jobs = config["jobs"]
         for name, job in jobs.items():

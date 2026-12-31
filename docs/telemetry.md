@@ -35,3 +35,48 @@ predate the change of target. Running, paused, queued, retrying and uncertain
 work suppresses these delivery warnings. Check clock changes, timer accuracy,
 the request unit and the actual workload before intervening. The checks are
 read-only and never submit a replacement.
+
+## Decision history
+
+The queue is the authority for dispatch. Each service retains 32 recent
+changes in the queue. On a subsequent queue update the host checkpoints
+committed events in batches of at least 24 to private compressed segments
+under the same state directory. Overlap is deduplicated by sequence. An
+unavailable archive never authorises or prevents a start. A failure to
+persist the queue itself still prevents dispatch.
+
+```sh
+sudo jobmarshal decisions example-backup.service --limit 200
+sudo jobmarshal decisions example-backup.service --after 200 --through 735
+```
+
+For the next page, set `--after` to the last sequence returned and keep
+`--through` and the response's `log_id` fixed until `more` is false.
+Use the actual cursor, including across gaps. The page size is 1–1,024.
+A true `gap` means some requested transitions are missing. A new log ID
+indicates a different stream. An empty log ID is possible before the
+first batch. The log cannot restore events lost before upgrade.
+
+The archive holds scheduler metadata including unit, timestamps, state,
+attempt, hold reason, retry time and available completion evidence. Reasons
+can include local paths. Restrict access to the state directory. The log
+does not copy process output or environment, identify individual human
+operators or replace the system journal. Coalesced submissions contribute
+to daily counters without generating duplicate state changes.
+
+Each service has up to 192 segments of 256 events and 4 MiB compressed.
+The oldest segments go first. Segments expire 30 days after their last
+write. Reads skip expired segments. Cleanup runs on a checkpoint or the
+next queue update after a day, including for idle jobs. The live 32 remain
+available independently. Archive writes reserve 16 MiB free. A write error
+raises `decision_log_unavailable`. Check space and permissions before
+intervening. The next update retries. A corrupt segment can be rebuilt
+from the surviving tail, with any earlier gap reported.
+
+With 0.7 or later on both ends, `agent-check --history DIR` automatically
+requests missing pages up to its inventory snapshot, even over SSH. It
+spends up to one minute starting catch-up reads, plus any final in-flight
+request. A failed transfer preserves the last good cursor and live advice,
+reports `decision_history_unavailable` and exits 1. Check `gap_at` and
+coverage before treating a cohort as complete. A replaced queue requires
+a new operator history after checking the cause.

@@ -50,6 +50,11 @@ def main():
     tick.add_argument("--quiet", action="store_true", help="suppress the queue snapshot on successful ticks")
     feedback = commands.add_parser("feedback", help="return recent queue decisions as structured JSON")
     feedback.add_argument("--limit", type=int, choices=range(1, 201), metavar="1..200", default=50)
+    decisions = commands.add_parser("decisions", help="read a service's decision history in sequence order")
+    decisions.add_argument("unit")
+    decisions.add_argument("--after", type=int, default=0, help="exclusive sequence cursor")
+    decisions.add_argument("--through", type=int, help="inclusive end sequence from the first page")
+    decisions.add_argument("--limit", type=int, default=200, help="events per page, 1 to 1024")
     agent = commands.add_parser("agent-check", help="advise a read-only monitoring hook")
     agent.add_argument("--host", metavar="SSH_ALIAS")
     agent.add_argument("--expect", action="append", default=[], metavar="SCHEDULED_SERVICE")
@@ -88,7 +93,17 @@ def main():
             advice = assess(snapshot, args.expect, args.max_wait, legacy=args.legacy_host)
             if args.history:
                 from .history import observe
-                advice["history"] = observe(args.history, snapshot)
+                def read_decisions(unit, after, through):
+                    if args.host is not None:
+                        return ssh(args.host, "decisions", unit, "--after", str(after), "--through", str(through),
+                                   "--limit", "1024", legacy=args.legacy_host)
+                    return queue.decisions(args.state_dir, unit, after, through, 1024)
+
+                reader = read_decisions if snapshot.get("decision_log") == 1 else None
+                advice["history"] = observe(args.history, snapshot, read_decisions=reader)
+                for unit, report in advice["history"].items():
+                    if report.get("error"):
+                        advice["issues"].append({"unit": unit, "problem": "decision_history_unavailable"})
             print(json.dumps(advice, indent=2, sort_keys=True))
             return 1 if advice["issues"] else 0
         if args.command == "dashboard":
@@ -97,6 +112,8 @@ def main():
             return 0
         if args.command == "github":
             result = github(args.repository, args.workflow, args.limit)
+        elif args.command == "decisions":
+            result = queue.decisions(args.state_dir, args.unit, args.after, args.through, args.limit)
         elif args.command == "feedback":
             result = {"events": queue.feedback(args.state_dir, args.limit)}
         else:

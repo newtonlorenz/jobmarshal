@@ -24,6 +24,11 @@ class AgentCheck(unittest.TestCase):
         self.job["queue"] = row
         return assess(self.snapshot, [self.unit], 600)
 
+    def test_failed_decision_storage_preserves_live_advice(self):
+        result = self.check(state="queued", requested_at=1800, log_error=True)
+        self.assertEqual(result["issues"][0]["problem"], "decision_log_unavailable")
+        self.assertEqual(result["decisions"][0]["action"], "wait")
+
     def test_wait_and_programmed_retry_are_not_failures(self):
         result = self.check(state="queued", requested_at=1800, reason="lock: /srv", events=[{"sequence": 12}])
         self.assertEqual(result["issues"], [])
