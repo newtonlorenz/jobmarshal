@@ -19,6 +19,11 @@ host and their timer targets.
   Even `sampled` coverage cannot guarantee full retention. `partial` signals
   missing evidence, and `unknown` means no usable records. Separate queries
   cap failures at 4,096 and activations at 20,480 with five seconds each.
+  For an otherwise usable sample, a two-second query checks for one PID 1
+  record at or before the window start. An observed `boundary` includes
+  `boundary_at` but cannot rule out gaps inside the day. A missing record
+  or unavailable query makes coverage partial. Already incomplete or empty
+  samples skip the check and report `unchecked`.
 
 Agent checks flag a still-failed, repeatedly failing scheduled or shadow
 service. A daemon can be running between crashes. `recent_automatic_restarts`

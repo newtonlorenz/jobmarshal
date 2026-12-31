@@ -39,7 +39,23 @@ def read_records(message_id, start, end, limit):
                           stderr=subprocess.DEVNULL, timeout=5).stdout
 
 
-def collect(jobs, now, read=read_records):
+def read_boundary(start):
+    """Check retention without reading any workload text or counting another event."""
+    command = (
+        "journalctl", "--system", "--no-pager", "--quiet", "--reverse", "--output=json",
+        "--output-fields=MESSAGE_ID", "--lines=1", f"--until=@{start}", "_PID=1",
+    )
+    row = subprocess.run(command, check=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, timeout=2).stdout.strip()
+    if not row:
+        return None
+    stamp = int(json.loads(row)["__REALTIME_TIMESTAMP"])
+    if not 0 < stamp <= start * 1_000_000:
+        raise ValueError("invalid journal boundary")
+    return stamp // 1_000_000
+
+
+def collect(jobs, now, read=read_records, boundary=read_boundary):
     """Report observed manager events, never infer workload success from them."""
     names = {job["unit"] for job in jobs}
     names.update(timer["target"] for job in jobs for timer in job.get("timers", []) if timer.get("target"))
@@ -93,6 +109,16 @@ def collect(jobs, now, read=read_records):
         journal["coverage"] = "partial"
     if not journal["rows"]:
         journal["coverage"] = "unknown"
+    journal["boundary"] = "unchecked"
+    if journal["coverage"] == "sampled":
+        try:
+            prior = boundary(start)
+            journal["boundary"] = "missing" if prior is None else "observed"
+            journal["boundary_at"] = prior
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, OverflowError):
+            journal["boundary"] = "unavailable"
+        if journal["boundary"] != "observed":
+            journal["coverage"] = "partial"
     for group in groups.values():
         group["later_activation"] = (activity[group["unit"]]["last_activation_at"] or 0) > group["last_at"]
         group["guidance"] = RESULTS[group["result"]]

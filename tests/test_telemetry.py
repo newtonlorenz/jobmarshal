@@ -36,7 +36,7 @@ class Journal(unittest.TestCase):
             return failures if kind == telemetry.UNIT_FAILED else activations
 
         jobs = [self.job]
-        return {"jobs": jobs, "checked_at": NOW, **telemetry.collect(jobs, NOW, read)}
+        return {"jobs": jobs, "checked_at": NOW, **telemetry.collect(jobs, NOW, read, lambda start: start - 1)}
 
     def problems(self, *args):
         return [r["problem"] for r in telemetry.issues(self.snapshot(*args))]
@@ -50,6 +50,34 @@ class Journal(unittest.TestCase):
         self.assertEqual([(i["result"], i["count"], i["later_activation"]) for i in report["incidents"]],
                          [("timeout", 2, True), ("signal", 1, True)])
         self.assertEqual(telemetry.issues(report), [])
+
+    def test_short_retention_does_not_look_like_a_full_day(self):
+        for boundary, expected in ((b"", "missing"), (b"bad", "unavailable"),
+                                   (started(5), "unavailable"), (started(86412), "observed")):
+            with self.subTest(expected=expected), patch("subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=data)
+                for data in (failed(20), started(10), boundary)
+            ]) as runner:
+                data = telemetry.collect([self.job], NOW)
+                self.assertEqual(data["journal"]["boundary"], expected)
+                self.assertEqual(data["journal"]["coverage"], "sampled" if expected == "observed" else "partial")
+                self.assertEqual(data["incidents"][0]["count"], 1)
+                command = runner.call_args.args[0]
+                self.assertIn("--lines=1", command)
+                self.assertIn("_PID=1", command)
+                self.assertIn("--output-fields=MESSAGE_ID", command)
+                self.assertIn(f"--until=@{NOW - 86400}", command)
+
+    def test_boundary_timeout_preserves_failure_evidence(self):
+        with patch("subprocess.run", side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=failed(30)),
+            subprocess.CompletedProcess([], 0, stdout=b""),
+            subprocess.TimeoutExpired("journalctl", 2),
+        ]):
+            data = telemetry.collect([self.job], NOW)
+        self.assertEqual(data["journal"]["coverage"], "partial")
+        self.assertEqual(data["journal"]["boundary"], "unavailable")
+        self.assertEqual(data["activity"][UNIT]["failures"], 1)
 
     def test_missing_journal_and_partial_results(self):
         with patch("subprocess.run", side_effect=FileNotFoundError):
