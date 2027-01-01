@@ -104,13 +104,21 @@ def remember(row):
     entry = {"requested_at": row["requested_at"], "finished_at": row["finished_at"], "state": row["state"],
              "attempts": row["attempts"], "wait_seconds": row.get("first_wait_seconds"),
              "policies": row.get("policies", [])}
+    if "coalesced" in row:
+        entry["coalesced"] = row["coalesced"]
+        entry["queue_deadline_missed"] = "queue_deadline_at" in row
     if current:
         for key in ("result", "verification", "classification", "duration_seconds", "peak_mib",
-                    "main_duration_seconds", "completed_at", "unit_completed_at", "committed", "work_status"):
+                    "main_duration_seconds", "completed_at", "unit_completed_at", "committed", "work_status",
+                    "freshness_late_seconds"):
             if run.get(key) is not None:
                 entry[key] = run[key]
     else:
         entry["classification"] = "interrupted"
+    # last_run describes one attempt. Compare the whole request, including earlier retries.
+    peak = max(row.get("request_peak_mib", 0), row.get("peak_mib", 0), entry.get("peak_mib", 0))
+    if peak:
+        entry["peak_mib"] = peak
     if row.get("hold_sample"):
         entry["hold_sample"] = row["hold_sample"]
     if row.get("wait_by_reason"):
@@ -125,12 +133,27 @@ def summary(runs):
     waits = [r["wait_seconds"] for r in runs if r.get("wait_seconds") is not None]
     durations = [r["duration_seconds"] for r in runs if r.get("duration_seconds") is not None]
     good = [r for r in runs if r["state"] == "succeeded"]
+    verified = [r for r in good if r.get("verification") == "verified"]
+    work = [r["committed"] for r in verified if type(r.get("committed")) is int and r["committed"] >= 0]
+    late = [r["freshness_late_seconds"] for r in verified if "freshness_late_seconds" in r]
+    peaks = [r["peak_mib"] for r in runs if r.get("peak_mib") is not None]
+    merged = [r["coalesced"] for r in runs if "coalesced" in r]
+    misses = [r["queue_deadline_missed"] for r in runs if "queue_deadline_missed" in r]
     return {
         "runs": len(runs),
         "succeeded": len(good),
-        "verified": sum(r.get("verification") == "verified" for r in good),
+        "verified": len(verified),
+        "retries": sum(max(0, r["attempts"] - 1) for r in runs),
+        "work_samples": len(work), "committed": sum(work) if work else None,
+        "productive": sum(n > 0 for n in work) if work else None,
+        "freshness_samples": len(late), "freshness_misses": sum(n > 0 for n in late) if late else None,
+        "max_late_seconds": max(late, default=None),
+        "coalesced_samples": len(merged), "coalesced": sum(merged) if merged else None,
+        "deadline_samples": len(misses), "deadline_misses": sum(misses) if misses else None,
+        "max_wait_seconds": max(waits, default=None),
+        "timings_complete": len(waits) == len(durations) == len(runs),
         "first_attempt": sum(r["attempts"] == 1 for r in good),
         "mean_wait_seconds": average(waits), "p95_wait_seconds": percentile(waits),
         "mean_duration_seconds": average(durations),
-        "peak_mib": max((r["peak_mib"] for r in runs if "peak_mib" in r), default=None),
+        "peak_samples": len(peaks), "peak_mib": max(peaks, default=None),
     }

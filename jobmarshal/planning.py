@@ -8,7 +8,8 @@ from . import capacity, outcomes, systemd
 
 
 DEFAULTS = {
-    "freshness_seconds": 0, "max_io_full_avg60": None, "max_cpu_some_avg60": None, "min_swap_free_mib": 0,
+    "freshness_seconds": 0, "freshness_boost": 0,
+    "max_io_full_avg60": None, "max_cpu_some_avg60": None, "min_swap_free_mib": 0,
     "lane": "default", "depends_on": {}, "after_completion_seconds": 0,
     "use_exit_clock": False, "after_start_seconds": 0, "boot_delay_seconds": None, "first_delay_seconds": None,
     "max_queue_seconds": 0, "late_policy": "run", "upstream_receipt": None,
@@ -38,6 +39,9 @@ def validate(job):
         and (load is None or type(load) in (float, int) and 0 < load <= 100)
     ):
         raise ValueError("invalid lane, capacity or dependency policy")
+    if (not bounded(job["freshness_boost"], 0, 100)
+            or (job["freshness_boost"] and not (job["freshness_seconds"] and job["receipt"]))):
+        raise ValueError("freshness_boost requires 0..100 points and a receipt with a freshness target")
     delays = [job[k] for k in ("boot_delay_seconds", "first_delay_seconds") if job[k] is not None]
     if (type(job["use_exit_clock"]) is not bool or (job["use_exit_clock"] and not job["after_completion_seconds"])
             or not bounded(job["after_start_seconds"], 0, 31536000)
@@ -158,6 +162,7 @@ def learn(row, job):
     peak = row.pop("peak_mib", 0)
     if peak:
         run["peak_mib"] = peak
+        row["request_peak_mib"] = max(peak, row.get("request_peak_mib", 0))
         row["recent_peaks"] = [*row.get("recent_peaks", []), peak][-8:]
         row["peak_observed_at"] = row["finished_at"]
     batch = job["batch"]
@@ -196,6 +201,35 @@ def estimate(job, row, now=None):
 def pending_memory(job, row, unit):
     """MemAvailable already excludes current usage. Reserve only the rest."""
     return max(0, estimate(job, row) - mib(unit.get("MemoryCurrent")))
+
+
+def output_age(row, now):
+    proof = row.get("last_verified_at")
+    run = row.get("last_run", {})
+    if proof is None and run.get("verification") == "verified":
+        proof = run.get("completed_at")
+    return now - proof if type(proof) is int and 0 < proof <= now else None
+
+
+def freshness_forecast(job, row, now):
+    """Estimate slack at the earliest possible start. Never predict when a lock will clear."""
+    limit = job.get("freshness_seconds")
+    if not limit or row.get("state") not in {"queued", "retry_wait"} or row.get("paused"):
+        return None
+    age = output_age(row, now)
+    if age is None:
+        return None
+    durations = [r["duration_seconds"] for r in row.get("recent_runs", [])[-8:]
+                 if r.get("state") == "succeeded" and r.get("verification") == "verified"
+                 and bounded(r.get("duration_seconds"), 0, 31536000)]
+    if len(durations) < 3:
+        return None
+    budget = (max(durations) * 5 + 3) // 4
+    backoff = max(0, row.get("retry_at", now) - now)
+    slack = limit - age - budget - backoff
+    boost = min(job.get("freshness_boost", 0), 100 - job.get("priority", 50)) if slack <= 0 else 0
+    return {"samples": len(durations), "runtime_budget_seconds": budget, "backoff_seconds": backoff,
+            "deadline_at": now + limit - age, "slack_seconds": slack, "priority_boost": boost}
 
 
 def overdue(job, row, now):

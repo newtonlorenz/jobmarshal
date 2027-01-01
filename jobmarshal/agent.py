@@ -3,7 +3,7 @@
 from datetime import datetime
 import re
 
-from . import outcomes, queue, systemd, telemetry
+from . import outcomes, planning, queue, systemd, telemetry
 from .inventory import TIMER_REQUEST
 
 
@@ -131,11 +131,7 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
             row.get("requested_at") is not None or policy.get("boot_delay_seconds") is not None
             or policy.get("first_delay_seconds") is not None)
         limit = policy.get("freshness_seconds", 0)
-        proof = row.get("last_verified_at")
-        run = row.get("last_run", {})
-        if proof is None and run.get("verification") == "verified":
-            proof = run.get("completed_at")
-        age = now - proof if type(proof) is int and 0 < proof <= now else None
+        age = planning.output_age(row, now)
         if limit and (age is None or age > limit):
             issues.append({"unit": unit, "problem": "output_age_unknown" if age is None else "stale_output",
                            "age_seconds": age, "limit_seconds": limit,
@@ -155,7 +151,7 @@ def assess(snapshot, expected, max_wait, *, legacy=False):
         decisions.append({
             "unit": unit, "state": row.get("state", "idle"), "paused": row.get("paused", False),
             "hold_sample": row.get("hold_sample"), "wait_by_reason": row.get("wait_by_reason", {}),
-            "output_age_seconds": age,
+            "output_age_seconds": age, "freshness": planning.freshness_forecast(policy, row, now),
             "overdue_seconds": max(0, age - limit) if limit and age is not None else None,
             "sequence": events[-1]["sequence"] if events else None,
             "action": code, "guidance": message, "reason": row.get("reason"),

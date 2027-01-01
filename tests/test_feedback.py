@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -137,6 +138,52 @@ class Recovery(Case):
         with self.assertRaisesRegex(ValueError, "supersede_uncertain"):
             self.policy(replay_safe=False, supersede_uncertain=True,
                         receipt={"path": "/srv/sent.json", "contract": "jobmarshal/v1"})
+
+    def test_verify_before_replacing_the_previous_freshness_clock(self):
+        path = self.directory.resolve() / "output"
+        config = self.policy(receipt={"path": str(path)}, freshness_seconds=60)
+        for t in (100, 200):
+            self.request(config, t)
+            self.tick(config, t)
+            path.write_text(str(t))
+            os.utime(path, (t + 10, t + 10))
+            self.host.finish(BACKUP)
+            row = self.tick(config, t + 40)[BACKUP]
+        first, second = row["recent_runs"]
+        self.assertNotIn("freshness_late_seconds", first)
+        self.assertEqual(second["freshness_late_seconds"], 40)
+
+    def test_request_history_distinguishes_merged_turns_and_deadlines(self):
+        config = self.policy(max_queue_seconds=30)
+        for t in (100, 110, 125):
+            self.request(config, t)
+        self.tick(config, 150)
+        self.host.finish(BACKUP)
+        self.tick(config, 200)
+        self.request(config, 210)
+        self.tick(config, 210)
+        self.host.finish(BACKUP)
+        runs = self.tick(config, 260)[BACKUP]["recent_runs"]
+        self.assertEqual([(r["coalesced"], r["queue_deadline_missed"]) for r in runs],
+                         [(2, True), (0, False)])
+
+    def test_request_peak_includes_retries_but_resets_for_the_next_request(self):
+        config = self.policy(retry_exit_codes=[75], max_attempts=2, retry_delay_seconds=5)
+        self.request(config, 100)
+        self.tick(config, 107)
+        self.host.data[BACKUP]["MemoryPeak"] = str(1000 * 1024**2)
+        self.host.finish(BACKUP, status=75, result="exit-code")
+        self.tick(config, 150)
+        self.tick(config, 160)
+        self.host.data[BACKUP]["MemoryPeak"] = str(100 * 1024**2)
+        self.host.finish(BACKUP)
+        row = self.tick(config, 200)[BACKUP]
+        self.assertEqual(row["last_run"]["peak_mib"], 100)
+        self.assertEqual(row["recent_runs"][-1]["peak_mib"], 1000)
+        self.request(config, 210)
+        self.tick(config, 210)
+        self.host.finish(BACKUP)
+        self.assertEqual(self.tick(config, 250)[BACKUP]["recent_runs"][-1]["peak_mib"], 100)
 
     def test_every_finished_request_is_remembered_once(self):
         config = self.policy(retry_exit_codes=[75], max_attempts=2, retry_delay_seconds=5)
@@ -302,6 +349,73 @@ class Trials(Case):
     def live(self):
         return trials.overlay(self.directory, self.config)["jobs"][BACKUP]["priority"]
 
+    def test_faster_runs_cannot_hide_regressions(self):
+        fields = dict(verification="verified", work_status="complete", committed=100,
+                      peak_mib=200, coalesced=0, queue_deadline_missed=False, attempts=2, freshness_late_seconds=0)
+        cases = [
+            (dict(committed=10), "less verified work"),
+            (dict(work_status="no_work", committed=0), "fewer productive runs"),
+            (dict(attempts=6), "more retries"),
+            (dict(coalesced=1), "more coalesced requests"),
+            (dict(queue_deadline_missed=True), "more missed queue deadlines"),
+            (dict(freshness_late_seconds=12), "more missed freshness targets"),
+            (dict(peak_mib=500), "higher peak memory"),
+            (dict(peak_mib=None), "incomplete peak memory evidence"),
+            (dict(committed=None), "incomplete work evidence"),
+            (dict(duration_seconds=None), "timing evidence missing"),
+            (dict(wait_seconds=500), "worse max wait seconds"),
+        ]
+        for change, reason in cases:
+            with self.subTest(change=change):
+                self.setUp()
+                self.begin([result(i, wait=60, **fields) for i in range(20)], min_runs=20)
+                faster = [result(2100 + i, wait=5, **fields) for i in range(20)]
+                faster[-1].update(change)
+                data = self.finish(faster)
+                self.assertEqual(self.live(), 50)
+                self.assertEqual(data["history"][-1]["outcome"], reason)
+
+    def test_batch_speed_without_work_counts_is_inconclusive(self):
+        self.begin(patch={"batch": {"min": 5, "max": 10, "target_seconds": 30}})
+        data = self.finish([result(2100 + i, wait=1) for i in range(10)])
+        self.assertEqual(data["history"][-1]["outcome"], "batch change needs verified work counts")
+
+    def test_a_smaller_freshness_gap_cannot_hide_a_larger_one(self):
+        self.begin([result(i, wait=60, verification="verified", freshness_late_seconds=10)
+                    for i in range(10)])
+        runs = [result(2100 + i, wait=1, verification="verified", freshness_late_seconds=0)
+                for i in range(10)]
+        runs[-1]["freshness_late_seconds"] = 90
+        data = self.finish(runs)
+        self.assertEqual(data["history"][-1]["outcome"], "longer freshness breach")
+
+    def test_fewer_missed_turns_can_win_without_a_speedup(self):
+        work = dict(verification="verified", work_status="complete", committed=100)
+        self.begin([result(i, coalesced=1, **work) for i in range(10)])
+        data = self.finish([result(2100 + i, coalesced=0, **work) for i in range(10)])
+        self.assertEqual(data["current"][BACKUP]["status"], "kept")
+        self.assertEqual(data["current"][BACKUP]["result"]["committed"], 1000)
+
+    def test_a_kept_trial_is_withdrawn_after_a_memory_kill(self):
+        self.begin()
+        self.finish([result(2100 + i, wait=5) for i in range(10)])
+        data = self.finish([result(9100, state="failed", result="oom-kill")], now=9200)
+        self.assertEqual(self.live(), 50)
+        self.assertEqual(data["history"][-1]["status"], "reverted")
+
+    def test_changed_receipt_invalidates_an_unrelated_priority_trial(self):
+        self.begin()
+        self.config = self.policy(memory_mib=400, priority=50, receipt={"path": "/new"})
+        self.assertEqual(self.live(), 50)
+        self.assertEqual(self.finish([])["history"][-1]["status"], "cancelled")
+
+    def test_missing_turn_counts_are_unknown_and_cannot_win(self):
+        self.begin()
+        data = self.finish([result(2100 + i, wait=5, coalesced=0) for i in range(10)])
+        last = data["history"][-1]
+        self.assertIsNone(last["baseline"]["coalesced"])
+        self.assertEqual(last["outcome"], "incomplete coalescing evidence")
+
     def test_improvement_is_kept_until_the_policy_adopts_it(self):
         self.begin()
         self.assertEqual(self.live(), 80)
@@ -463,6 +577,8 @@ class Advice(Case):
         found = advise.recommend(self.policy(), {BACKUP: {"recent_runs": runs}})
         facts = {item["kind"]: item["evidence"] for item in found}
         self.assertEqual(facts["long_wait"]["max_wait_seconds"], 1100)
+        self.assertEqual(facts["long_wait"]["blocked_by"], "memory pressure")
+        self.assertEqual(facts["long_wait"]["blocked_seconds"], 1090)
         self.assertEqual(facts["long_wait"]["wait_by_reason"], {"memory pressure": 1090})
         self.assertEqual(facts["empty_work"]["seconds"], 700)
         short = [result(1, duration=0, work_status="no_work", verification="verified")] * 10
@@ -477,6 +593,39 @@ class Advice(Case):
         return {r["kind"]: r for r in found}
 
     receipt = {"path": "/srv/out.json"}
+
+    def test_wait_seconds_outweigh_poll_counts_and_require_a_majority(self):
+        runs = [result(i, wait=120, held_by="parallel limit",
+                       wait_by_reason={"parallel limit": 10, "memory pressure": 110}) for i in range(6)]
+        found = self.kinds(runs, receipt=self.receipt)
+        self.assertEqual(list(found), ["resource_pressure"])
+        self.assertEqual(found["resource_pressure"]["evidence"]["blocked_seconds"], 660)
+        for reasons in ({"lock": 60, "memory pressure": 60}, {"paused": 120}, {"lock": 10}):
+            for run in runs:
+                run["wait_by_reason"] = reasons
+            self.assertEqual(list(self.kinds(runs, receipt=self.receipt)), ["contention"])
+
+    def test_no_memory_cut_after_a_kill(self):
+        runs = [result(i, peak_mib=100) for i in range(5)]
+        runs.append(result(10, state="uncertain", result="oom-kill"))
+        self.assertNotIn("memory_over_reserved", self.kinds(runs, memory_mib=1000))
+
+    def test_freshness_warning_is_advisory_and_includes_retry_delay(self):
+        config = self.policy(receipt=self.receipt, freshness_seconds=600)
+        runs = [result(i, duration=40, verification="verified") for i in range(3)]
+        row = dict(state="retry_wait", retry_at=1060, requested_at=970, last_verified_at=500,
+                   recent_runs=runs, reason="waiting for retry")
+        def warnings():
+            return advise.recommend(config, {BACKUP: row}, now=1000)
+        warning, = warnings()
+        self.assertEqual(warning["kind"], "freshness_risk")
+        self.assertEqual(warning["evidence"]["slack_seconds"], -10)
+        self.assertEqual(warning["evidence"]["priority_boost"], 0)
+        row["paused"] = True
+        self.assertFalse(warnings())
+        row["paused"] = False
+        runs[-1]["verification"] = "exit_only"
+        self.assertFalse(warnings())
 
     def test_regular_wait_suggests_a_bounded_schedule_shift(self):
         runs = [result(i * 1000, wait=170 + i, held_by="lock") for i in range(6)]

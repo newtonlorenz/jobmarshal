@@ -38,6 +38,19 @@ class AgentCheck(unittest.TestCase):
                                                                "completed_at": 1950})["issues"][0]["problem"],
                          "output_age_unknown")
 
+    def test_a_forecast_does_not_raise_an_incident_or_change_backoff(self):
+        self.job["policy"] = {"freshness_seconds": 600, "priority": 95, "freshness_boost": 20,
+                              "receipt": {"path": "/out"}}
+        runs = [{"state": "succeeded", "duration_seconds": n, "verification": "verified"}
+                for n in (20, 40, 60)]
+        report = self.check(state="retry_wait", retry_at=2030, requested_at=1800,
+                            last_verified_at=1500, recent_runs=runs)
+        self.assertEqual(report["issues"], [])
+        decision = report["decisions"][0]
+        self.assertEqual(decision["action"], "wait")
+        self.assertEqual(decision["freshness"], {"samples": 3, "runtime_budget_seconds": 75,
+                         "backoff_seconds": 30, "deadline_at": 2100, "slack_seconds": -5, "priority_boost": 5})
+
     def test_failed_decision_storage_preserves_live_advice(self):
         result = self.check(state="queued", requested_at=1800, log_error=True)
         self.assertEqual(result["issues"][0]["problem"], "decision_log_unavailable")

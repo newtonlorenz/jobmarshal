@@ -208,7 +208,7 @@ def new_request(row, now):
     kept = ("log_id", "log_cleanup", "logged_through", "log_error", "paused", "last_run", "events",
             "successful_durations", "consecutive_failures", "last_verified_at",
             "cooldown_until", "recent_peaks", "peak_observed_at", "batch_size", "totals", "daily", "recent_runs")
-    request = {"state": "queued", "requested_at": now, "attempts": 0,
+    request = {"state": "queued", "requested_at": now, "attempts": 0, "coalesced": 0,
                **{key: row[key] for key in kept if key in row}}
     count(request, "requests")
     return request
@@ -228,6 +228,8 @@ def request(directory, jobs, unit, now, resolve=False, expected_resolution=None)
                       and jobs[unit]["supersede_uncertain"])
         if row and row["state"] not in TERMINAL | {"idle"} and not resolve and not superseded:
             count(row, "coalesced")
+            if "coalesced" in row:  # Older pending requests have no per-request baseline.
+                row["coalesced"] += 1
             if row["state"] in RUNNING:
                 row["repeat_requested_at"] = now
             record(unit, row, now, coalesced=True)
@@ -372,6 +374,10 @@ def reconcile(row, unit, job, boot_id, now, monotonic_us):
     if verification == "verified":
         run = row["last_run"]
         if run["completed_at"] is not None:
+            # Until reconciliation, consumers of the queue still see the previous proof.
+            previous_age = planning.output_age(row, now) if row.get("last_verified_at") else None
+            if job["freshness_seconds"] and previous_age is not None:
+                run["freshness_late_seconds"] = max(0, previous_age - job["freshness_seconds"])
             row["last_verified_at"] = run["completed_at"]
         if "work_status" in run:
             increments[run["work_status"]] = 1
@@ -430,10 +436,14 @@ def admission_order(config, state, units, resources, timers, now, *, simultaneou
         if not queued and not simultaneous:
             continue
         waited = max(0, now - row["requested_at"]) if queued else 0
-        priority = job["priority"] + waited // config["age_seconds"]
-        eligible.append((-priority, now - waited, name))
-    for _, _, name in sorted(eligible):
+        forecast = planning.freshness_forecast(job, row, now)
+        boost = forecast["priority_boost"] if forecast else 0
+        priority = job["priority"] + boost + waited // config["age_seconds"]
+        eligible.append((-priority, now - waited, name, forecast))
+    for rank, _, name, forecast in sorted(eligible):
         proposed = decision(name, jobs[name], config, state, units, resources, active, timers, now)
+        if forecast:
+            proposed.update(freshness=forecast, effective_priority=-rank)
         if proposed["decision"] == "eligible":
             active.add(name)
         yield name, proposed

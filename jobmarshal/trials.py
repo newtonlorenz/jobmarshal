@@ -11,17 +11,35 @@ import time
 
 from . import evidence, queue
 
-TUNABLE = {"priority", "memory_mib", "cpu_slots", "max_load_per_cpu", "max_memory_full_avg60",
+TUNABLE = {"freshness_boost", "priority", "memory_mib", "cpu_slots", "max_load_per_cpu", "max_memory_full_avg60",
            "min_available_mib", "retry_delay_seconds", "cooldown_seconds", "batch"}
 LIVE = {"active", "kept"}
 FILE = "trials"
 COUNTS = ("runs", "succeeded", "verified", "first_attempt")
 TIMINGS = ("mean_wait_seconds", "p95_wait_seconds", "mean_duration_seconds")
+COVERAGE = (("work_samples", "verified", "work"), ("peak_samples", "runs", "peak memory"),
+            ("freshness_samples", "verified", "freshness"),
+            ("coalesced_samples", "runs", "coalescing"), ("deadline_samples", "runs", "deadline"))
+COSTS = (("retries", "more retries"), ("coalesced", "more coalesced requests"),
+         ("freshness_misses", "more missed freshness targets"), ("deadline_misses", "more missed queue deadlines"))
 
 
 def measured(summary):
-    return (isinstance(summary, dict) and all(type(summary.get(key)) is int and evidence.bounded(summary[key]) for key in COUNTS)
-            and all(summary.get(key) is None or evidence.bounded(summary[key]) for key in TIMINGS))
+    if not isinstance(summary, dict) or not all(queue.integer(summary.get(k), 0, evidence.LIMIT) for k in COUNTS):
+        return False
+    if not all(summary.get(k) is None or evidence.bounded(summary[k]) for k in TIMINGS):
+        return False
+    if "timings_complete" not in summary:
+        return True  # Existing trials can still be stopped, but cannot win with a legacy baseline.
+    if type(summary["timings_complete"]) is not bool or not queue.integer(summary.get("retries"), 0, 10 * evidence.LIMIT):
+        return False
+    if not all(queue.integer(summary.get(k), 0, summary[denominator]) for k, denominator, _ in COVERAGE):
+        return False
+    optional = ("max_wait_seconds", "max_late_seconds", "productive", "coalesced",
+                "peak_mib", "freshness_misses", "deadline_misses")
+    return (all(k in summary and (summary[k] is None or evidence.bounded(summary[k])) for k in optional)
+            and "committed" in summary and (summary["committed"] is None
+                 or queue.integer(summary["committed"], 0, evidence.LIMIT * 2**63)))
 
 
 def well_formed(trial):
@@ -31,7 +49,8 @@ def well_formed(trial):
             and trial["patch"].keys() == trial["previous"].keys() and not trial["patch"].keys() - TUNABLE
             and all(type(trial.get(key)) is int and evidence.bounded(trial[key])
                     for key in ("started_at", "expires_at", "min_runs"))
-            and measured(trial.get("baseline")) and (trial["status"] == "active" or measured(trial.get("result"))))
+            and measured(trial.get("baseline")) and trial["min_runs"] == trial["baseline"]["runs"]
+            and (trial["status"] == "active" or measured(trial.get("result"))))
 
 
 def read(directory):
@@ -46,6 +65,9 @@ def read(directory):
 
 def identity(job):
     """Name the installed policy that produced a result."""
+    # Adding a disabled option must not invalidate earlier measurements.
+    if job.get("freshness_boost") == 0:
+        job = {key: value for key, value in job.items() if key != "freshness_boost"}
     return hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -59,7 +81,8 @@ def checked(unit, job, patch):
 
 
 def applicable(unit, trial, jobs):
-    return unit in jobs and all(jobs[unit].get(key) == value for key, value in trial["previous"].items())
+    return (unit in jobs and ("installed" not in trial or trial["installed"] == identity(jobs[unit]))
+            and all(jobs[unit].get(key) == value for key, value in trial["previous"].items()))
 
 
 def overlay(directory, config):
@@ -99,7 +122,8 @@ def start(directory, config, unit, patch, reason, *, min_runs=10, max_days=14, n
             raise ValueError(f"needs {min_runs} earlier results under the installed policy, found {len(before)}")
         trial = {"id": secrets.token_hex(8), "unit": unit, "patch": patch, "previous": previous,
                  "reason": reason.strip()[:240], "started_at": now, "expires_at": now + max_days * 86400,
-                 "min_runs": min_runs, "baseline": evidence.summary(before), "status": "active"}
+                 "min_runs": min_runs, "baseline": evidence.summary(before), "status": "active",
+                 "installed": identity(job)}
         current[unit] = trial
         queue.save(directory / f"{FILE}.json", data)
         return trial
@@ -110,13 +134,17 @@ def results(trial, runs):
     return [r for r in runs if r.get("policies") == [trial["id"]]]
 
 
+def memory_kill(trial, runs):
+    # A request queued before the trial may still have run with its values.
+    return any(evidence.memory_kill(r) and trial["id"] in r.get("policies", []) for r in runs)
+
+
 def verdict(trial, touched):
     """Return a final status and the reason, or None while evidence is still building."""
     before = trial["baseline"]
-    runs = results(trial, touched)
+    runs = results(trial, touched)[:trial["min_runs"]]
     after = evidence.summary(runs)
-    # A request queued before the trial may still have run with its values.
-    if any(evidence.memory_kill(r) and trial["id"] in r.get("policies", []) for r in touched):
+    if memory_kill(trial, touched):
         return "reverted", "memory kill during the trial", after
     lost = after["runs"] - after["succeeded"]
     if lost > before["runs"] - before["succeeded"] + 1:
@@ -126,13 +154,35 @@ def verdict(trial, touched):
     for key in ("succeeded", "verified", "first_attempt"):
         if after[key] < before[key]:
             return "reverted", f"fewer {key.replace('_', ' ')} runs", after
-    if any(before.get(key) is None or after[key] is None for key in TIMINGS):
+    if not before.get("timings_complete") or not after["timings_complete"]:
         return "reverted", "timing evidence missing", after
-    for key in TIMINGS:
+    for samples, denominator, label in COVERAGE:
+        if not (before[samples] or after[samples]):
+            continue  # Both windows lack this optional measurement.
+        if any(window[samples] != window[denominator] for window in (before, after)):
+            return "reverted", f"incomplete {label} evidence", after
+    if "batch" in trial["patch"] and not (before["work_samples"] and after["work_samples"]):
+        return "reverted", "batch change needs verified work counts", after
+    if "freshness_boost" in trial["patch"] and not (before["freshness_samples"] and after["freshness_samples"]):
+        return "reverted", "priority boost needs measured freshness", after
+    if before["work_samples"]:
+        if after["productive"] < before["productive"]:
+            return "reverted", "fewer productive runs", after
+        if after["committed"] < before["committed"]:
+            return "reverted", "less verified work", after
+    for key, reason in COSTS:
+        if before[key] is not None and after[key] > before[key]:
+            return "reverted", reason, after
+    if before["freshness_samples"] and after["max_late_seconds"] > before["max_late_seconds"] + 5:
+        return "reverted", "longer freshness breach", after
+    if before["peak_samples"] and after["peak_mib"] > before["peak_mib"] * 1.25:
+        return "reverted", "higher peak memory", after
+    for key in (*TIMINGS, "max_wait_seconds"):
         # Five seconds absorbs one dispatcher interval on jobs that barely wait at all.
         if after[key] > before[key] * 1.25 + 5:
             return "reverted", f"worse {key.replace('_', ' ')}", after
     better = any(after[key] > before[key] for key in ("succeeded", "verified", "first_attempt"))
+    better |= any(before[key] is not None and after[key] < before[key] for key, _ in COSTS)
     better |= any(before[key] - after[key] > max(1, before[key] * 0.1) for key in TIMINGS)
     return ("kept", "measured improvement", after) if better else ("reverted", "no measured improvement", after)
 
@@ -155,8 +205,12 @@ def settle_one(data, unit, config, state, now):
         close(data, unit, "adopted", "the installed policy now has these values", now)
     elif not applicable(unit, trial, config["jobs"]):
         close(data, unit, "cancelled", "the installed policy changed", now)
-    elif trial["status"] == "active":
+    else:
         runs = state.get(unit, {}).get("recent_runs", [])
+        if trial["status"] == "kept":
+            if memory_kill(trial, runs):
+                close(data, unit, "reverted", "memory kill after the comparison window", now)
+            return
         if decided := verdict(trial, runs):
             close(data, unit, *decided[:2], now, decided[2])
         elif now >= trial["expires_at"]:
