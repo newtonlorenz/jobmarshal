@@ -24,6 +24,22 @@ checkout is available on multiple machines.
    peak memory, failed tests and retries on identical inputs. A prediction
    includes neither checkout time nor network and scheduling overhead.
 
+## Run two modules locally
+
+Try the included tests in a trusted clone with Python 3.10+ and SQLite.
+This creates a temporary coordinator directory and runs two modules locally.
+
+```sh
+set -e
+work=$(mktemp -d)
+python3 -m jobmarshal ci snapshot --runner local > "$work/local.json"
+python3 -m jobmarshal ci plan examples/ci.json "$work/local.json"
+python3 -m jobmarshal ci init examples/ci.json "$work/local.json" --state "$work" --run demo
+python3 -m jobmarshal ci worker examples/ci.json --runner local --state "$work" --run demo
+python3 -m jobmarshal ci status --state "$work" --run demo > "$work/results.json"
+python3 -m jobmarshal ci insights --history "$work/results.json"
+```
+
 ## Two machines over SSH
 
 Use a dedicated unprivileged account on an existing coordinator. Keep its
@@ -32,7 +48,7 @@ loss. One service account owns a fleet. Only trusted peers may access this
 account. There is no built-in authentication or multi-tenant isolation.
 
 For unlabelled one-slot runners, the coordinator can collect snapshots over
-SSH. The example uses the same checkout as the README, with a unique run ID.
+SSH. The example uses the same checkout as the local example, with a unique run ID.
 Install the CLI at `/usr/local/bin/jobmarshal` on each participant. Use
 existing SSH aliases with non-interactive access and verified host keys.
 

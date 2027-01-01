@@ -8,8 +8,13 @@
     "url": "git+https://github.com/newtonlorenz/jobmarshal.git"
   },
   "bin": {"jobmarshal": "bin/jobmarshal"},
-  "files": ["bin/jobmarshal", "jobmarshal/*.py", "jobmarshal/web/*", "examples/*", "docs/*.md", "CONTRIBUTING.md", "build.sh"],
+  "files": [
+    "bin/jobmarshal", "jobmarshal/*.py", "jobmarshal/web/*",
+    "examples/*.json", "examples/*.py", "examples/*.service", "examples/*.timer",
+    "examples/fast-wake/*.conf", "docs/*.md", "docs/assets/forecast.svg",
+    "docs/assets/dashboard.png", "CONTRIBUTING.md", "build.sh"
+  ],
   "os": ["linux", "darwin"],
-  "keywords": ["systemd", "jobs", "scheduler", "automation", "monitoring"],
+  "keywords": ["systemd", "jobs", "scheduler", "automation", "monitoring", "github-actions", "ci", "test-parallelization"],
   "scripts": {"test": "python3 -m unittest discover -s tests"}
 }

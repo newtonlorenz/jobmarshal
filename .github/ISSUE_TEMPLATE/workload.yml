@@ -1,0 +1,27 @@
+name: Share a scheduling problem
+description: Propose a use case or improvement with an example workload.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Invent names, paths and timings. Keep production data and credentials private.
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Which jobs compete for resources?
+      placeholder: Two imports share a database lock. A third task needs 1 GiB and can run independently.
+    validations:
+      required: true
+  - type: textarea
+    id: decision
+    attributes:
+      label: What should JobMarshal do?
+      description: Explain which job should start or wait, and why. Include any work that must never be repeated.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How could we tell it helped?
+      description: Useful measures include verified outputs, queue delay, missed triggers, memory peaks and retries.

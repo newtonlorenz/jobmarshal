@@ -5,6 +5,20 @@ dependencies. A change to admission should come with a small failing example,
 the expected decision, and the evidence that would let the job resume.
 Use invented unit names, paths and data in public examples.
 
+## Your first pull request
+
+1. Pick a [starter issue](https://github.com/newtonlorenz/jobmarshal/contribute)
+   or [describe a workload](https://github.com/newtonlorenz/jobmarshal/issues/new/choose).
+   A correction to an example is welcome too.
+2. Fork the repository, clone your fork and create a branch from `main`.
+   Run `python3 -m examples.demo` from the repository root to see the
+   queue and CI planner make decisions without starting any jobs.
+3. Reproduce the problem with a small synthetic case. Run the closest tests,
+   for example `python3 -m unittest discover -s tests -p test_ci_plan.py`.
+   For documentation changes, try the commands you edited.
+4. Open a focused pull request against `main`. Include the command, result
+   and any limitations. Keep discussion constructive and explain trade-offs.
+
 ## How a request moves through the system
 
 1. A calendar timer or operator asks for one allowlisted oneshot. `queue.py`
@@ -24,6 +38,9 @@ Use invented unit names, paths and data in public examples.
    one durable placement ledger owned by the operator.
 5. The GitHub Action and CLI both call `worker_capacity`. They measure the
    current runner. The workflow retains ownership of which work to run.
+6. For distributed tests, `ci_plan.py` forecasts placements, `ci_leases.py`
+   coordinates claims and `ci_run.py` runs local commands. `ci_insights.py`
+   summarises receipts and saved workflow reports.
 
 ## Reproduce the checks
 

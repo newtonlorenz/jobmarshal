@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="412" viewBox="0 0 1280 412" role="img" aria-labelledby="title desc">
+  <title id="title">JobMarshal</title>
+  <desc id="desc">Synthetic CI forecast. Four tests finish in 90 seconds with round-robin scheduling and 60 seconds with JobMarshal on the same two runners.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="0.5">
+      <stop stop-color="#0e1919"/><stop offset="1" stop-color="#132b27"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1.15" fill="#488673" opacity=".37"/>
+    </pattern>
+    <pattern id="idle" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+      <path d="M0 0V10" stroke="#719487" stroke-width="3" opacity=".35"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="412" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="412" rx="24" fill="url(#grid)"/>
+  <g font-family="Helvetica Neue,Helvetica,Arial,sans-serif" fill="#f3f9f4">
+    <g transform="translate(62 51) scale(0.84)">
+      <g transform="translate(0 6) scale(2.4)" fill="#b5f492">
+        <path d="M1 5h8m6 0h14M1 14h18m6 0h4M1 23h3m6 0h19" fill="none" stroke="#b5f492" stroke-width="2"/>
+        <path d="M9 1h6v8H9zM19 10h6v8h-6zM4 19h6v8H4z"/>
+      </g>
+      <text x="95" y="65" font-weight="700" font-size="78" letter-spacing="-3">JobMarshal</text>
+    </g>
+    <text x="1216" y="97" text-anchor="end" fill="#d0dfd8" font-size="30" font-weight="500">systemd scheduling + CI load balancing</text>
+    <g transform="translate(0 0)">
+      <path d="M64 145H1216" stroke="#527166" stroke-width="1.5"/>
+      <text x="64" y="199" font-size="24" font-weight="600" letter-spacing="2.4" fill="#bcd0c7">CI FORECAST  /  4 TESTS  /  2 RUNNERS</text>
+      <text x="1216" y="199" text-anchor="end" font-size="24" fill="#bcd0c7">Simulated workload</text>
+      <text x="64" y="268" font-size="33" font-weight="600">Round-robin</text>
+      <rect x="320" y="225" width="396" height="28" rx="5" fill="#f2bf7b"/>
+      <rect x="720" y="225" width="316" height="28" rx="5" fill="#d99556"/>
+      <rect x="320" y="259" width="76" height="28" rx="5" fill="#f2bf7b"/>
+      <rect x="400" y="259" width="156" height="28" rx="5" fill="#d99556"/>
+      <rect x="560" y="259" width="476" height="28" rx="4" fill="url(#idle)"/>
+      <text x="1216" y="272" text-anchor="end" fill="#f2bf7b" font-weight="700" font-size="48">90 s</text>
+      <text x="64" y="357" font-size="33" font-weight="600">JobMarshal</text>
+      <rect x="320" y="314" width="396" height="28" rx="5" fill="#b5f492"/>
+      <rect x="720" y="314" width="76" height="28" rx="5" fill="#73d3ac"/>
+      <rect x="800" y="314" width="236" height="28" rx="4" fill="url(#idle)"/>
+      <rect x="320" y="348" width="316" height="28" rx="5" fill="#b5f492"/>
+      <rect x="640" y="348" width="156" height="28" rx="5" fill="#73d3ac"/>
+      <rect x="800" y="348" width="236" height="28" rx="4" fill="url(#idle)"/>
+      <text x="1216" y="361" text-anchor="end" fill="#b5f492" font-weight="700" font-size="48">60 s</text>
+    </g>
+  </g>
+</svg>
