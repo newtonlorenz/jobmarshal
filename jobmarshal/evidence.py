@@ -115,6 +115,10 @@ def remember(row):
                 entry[key] = run[key]
     else:
         entry["classification"] = "interrupted"
+    # last_run describes one attempt. Compare the whole request, including earlier retries.
+    peak = max(row.get("request_peak_mib", 0), row.get("peak_mib", 0), entry.get("peak_mib", 0))
+    if peak:
+        entry["peak_mib"] = peak
     if row.get("hold_sample"):
         entry["hold_sample"] = row["hold_sample"]
     if row.get("wait_by_reason"):

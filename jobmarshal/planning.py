@@ -162,6 +162,7 @@ def learn(row, job):
     peak = row.pop("peak_mib", 0)
     if peak:
         run["peak_mib"] = peak
+        row["request_peak_mib"] = max(peak, row.get("request_peak_mib", 0))
         row["recent_peaks"] = [*row.get("recent_peaks", []), peak][-8:]
         row["peak_observed_at"] = row["finished_at"]
     batch = job["batch"]

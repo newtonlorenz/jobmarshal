@@ -167,6 +167,24 @@ class Recovery(Case):
         self.assertEqual([(r["coalesced"], r["queue_deadline_missed"]) for r in runs],
                          [(2, True), (0, False)])
 
+    def test_request_peak_includes_retries_but_resets_for_the_next_request(self):
+        config = self.policy(retry_exit_codes=[75], max_attempts=2, retry_delay_seconds=5)
+        self.request(config, 100)
+        self.tick(config, 107)
+        self.host.data[BACKUP]["MemoryPeak"] = str(1000 * 1024**2)
+        self.host.finish(BACKUP, status=75, result="exit-code")
+        self.tick(config, 150)
+        self.tick(config, 160)
+        self.host.data[BACKUP]["MemoryPeak"] = str(100 * 1024**2)
+        self.host.finish(BACKUP)
+        row = self.tick(config, 200)[BACKUP]
+        self.assertEqual(row["last_run"]["peak_mib"], 100)
+        self.assertEqual(row["recent_runs"][-1]["peak_mib"], 1000)
+        self.request(config, 210)
+        self.tick(config, 210)
+        self.host.finish(BACKUP)
+        self.assertEqual(self.tick(config, 250)[BACKUP]["recent_runs"][-1]["peak_mib"], 100)
+
     def test_every_finished_request_is_remembered_once(self):
         config = self.policy(retry_exit_codes=[75], max_attempts=2, retry_delay_seconds=5)
         self.request(config, 100)
