@@ -59,6 +59,7 @@ times depend on your workload and coordination overhead.
 | The next sync could finish too late | [Forecast when output will go stale](docs/improving.md#output-age-and-exceptional-waits) and optionally give the queued sync a priority boost. |
 | A faster batch might deliver less work | [Try a reversible policy change](docs/improving.md#try-one-change-and-undo-it-unless-it-helps) and compare verified output, delays and retries. |
 | CI runs out of memory | [Size a parallel step](#github-actions) using CPU and memory limits. |
+| Two jobs want the same server | [Plan both placements together](docs/coordination.md#plan-several-services-together) so a flexible job leaves room for one with fewer options. |
 | One runner is busy while others sit idle | [Plan a distributed run](#distributed-ci) with past timings and memory peaks. |
 | The same test keeps failing on different branches | [Compare workflow reports](docs/ci-insights.md) from your existing GitHub CLI login. |
 | A scheduled run went missing | [Trace the decision](docs/operator-guide.md#investigate-a-missed-job) and [account for every trigger](docs/slots.md). |
