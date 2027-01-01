@@ -1,9 +1,9 @@
 # JobMarshal
 
-**Keep scheduled Linux jobs from getting in each other’s way.** JobMarshal sits
-between a systemd timer and the service it already runs. It queues a request
-when the machine is busy, explains what is blocking it, and checks the output
-when the job finishes.
+**Decide which jobs can run now, where they fit and whether they finished.**
+JobMarshal queues scheduled Linux services and splits independent CI tests
+across trusted runners. It uses live capacity and past results to keep busy
+machines responsive and records the reason when work has to wait.
 
 Imagine an archive rebuild and a time-critical import both need the same
 database. Give the import priority, tell JobMarshal about the shared lock,
@@ -19,6 +19,9 @@ lock. The original service still owns its code, account and resource limits.
 | Supervise several servers from one machine | [Open the private dashboard](#dashboard) |
 | Choose a host for a portable job | [Preview placement over SSH](docs/coordination.md) |
 | Keep a parallel test step within a runner’s resources | [Use the GitHub Action](docs/action.md) |
+| Divide a test suite across machines | [Run distributed CI](#distributed-ci) |
+| Balance speed and cost using past results | [Plan a run](docs/ci-plan.md) |
+| Compare queue delays and failures across repositories | [Analyse CI reports](docs/ci-insights.md) |
 | Find repeated test failures across commits | [Inspect CI failures](#investigate-a-missed-job) |
 
 ## What changes when you install it?
@@ -48,19 +51,48 @@ The example checks available memory, disk space, memory pressure and a
 conflicting import service before admitting a backup. Replace the service
 names and thresholds with your own before installing anything.
 
+## Distributed CI
+
+A slow test suite can leave one runner busy long after the others finish.
+Give JobMarshal a list of independent test commands and a recent capacity
+sample from each runner. It checks labels, CPU slots, memory and configured
+pressure limits, then compares projected time or cost with round-robin
+placement. Every worker rechecks local conditions before starting a command.
+
+Try the included tests in a trusted clone with Python 3.10+ and SQLite.
+This creates a temporary coordinator directory and runs two modules locally.
+
+```sh
+set -e
+work=$(mktemp -d)
+python3 -m jobmarshal ci snapshot --runner local > "$work/local.json"
+python3 -m jobmarshal ci plan examples/ci.json "$work/local.json"
+python3 -m jobmarshal ci init examples/ci.json "$work/local.json" --state "$work" --run demo
+python3 -m jobmarshal ci worker examples/ci.json --runner local --state "$work" --run demo
+python3 -m jobmarshal ci status --state "$work" --run demo > "$work/results.json"
+python3 -m jobmarshal ci insights --history "$work/results.json"
+```
+
+For separate machines, follow the [distributed CI guide](docs/distributed-ci.md).
+This is an experimental, opt-in mode. A single coordinator records leases and
+accepts one result per task. Lost workers can leave uncertain work.
+Only explicitly replay-safe tests may run again. A CI workflow must check
+`ci status` before accepting a build. GitHub or GitLab still owns the
+workflow, runner assignment and merge rules.
+
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.13.0).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.14.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.13.0
-curl -fLO "$base/jobmarshal-0.13.0.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.14.0
+curl -fLO "$base/jobmarshal-0.14.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.13.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.13.0.tgz
+grep '  jobmarshal-0.14.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.14.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```

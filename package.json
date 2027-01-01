@@ -1,7 +1,7 @@
 {
   "name": "jobmarshal",
-  "version": "0.13.0",
-  "description": "Queue systemd jobs with live resource checks, adaptive scheduling and a private dashboard",
+  "version": "0.14.0",
+  "description": "Schedule systemd jobs and distribute CI tasks across trusted runners",
   "license": "MIT",
   "repository": {
     "type": "git",
