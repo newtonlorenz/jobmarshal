@@ -82,6 +82,76 @@ class QueueTests(unittest.TestCase):
     def tick(self, now):
         return queue.tick(self.directory, self.config, now, self.host)
 
+    def test_freshness_boost_changes_order_only_when_needed_and_safe(self):
+        for boost, proof, locked, age, winner in (
+                (0, 460, False, 0, AUDIT), (15, 460, False, 0, BACKUP),
+                (15, 600, False, 0, AUDIT), (15, 1001, False, 0, AUDIT),
+                (15, 460, True, 0, AUDIT), (15, 460, False, 1200, AUDIT)):
+            with self.subTest(boost=boost, proof=proof, locked=locked, age=age):
+                self.setUp()
+                self.config = queue.policy({"jobs": {
+                    BACKUP: {"priority": 50, "freshness_seconds": 600, "freshness_boost": boost,
+                             "receipt": {"path": "/missing"}, "locks": ["/heavy.lock"]},
+                    AUDIT: {"priority": 60}}})
+                self.host.locked = locked
+                self.request(BACKUP, 2000)
+                self.request(AUDIT, 2000 - age)
+                with queue.locked(self.directory) as (path, state):
+                    state[BACKUP].update(last_verified_at=proof + 1000, recent_runs=[
+                        {"state": "succeeded", "verification": "verified", "duration_seconds": t}
+                        for t in (10, 20, 50)])
+                    queue.save(path, state)
+                plan = dict(queue.admission_order(self.config, state, self.host.data,
+                                                  self.host.resources([]), {}, 2000))
+                self.assertEqual(plan[winner]["decision"], "eligible")
+                self.tick(2000)
+                self.assertEqual(self.host.starts, [winner])
+
+    def test_shared_slot_tradeoff_with_real_receipts(self):
+        for boost, late, audit_wait in ((0, 170, 0), (15, 0, 50)):
+            with self.subTest(boost=boost):
+                self.setUp()
+                output = self.directory.resolve() / "output"
+                self.config = queue.policy({"jobs": {
+                    BACKUP: {"priority": 50, "freshness_seconds": 600, "freshness_boost": boost,
+                             "receipt": {"path": str(output)}},
+                    AUDIT: {"priority": 60}}})
+
+                def finish_backup(now):
+                    output.write_text(str(now))
+                    os.utime(output, (now, now))
+                    self.host.finish(BACKUP, duration=50)
+                    return self.tick(now)
+
+                for t in (110, 260, 410):
+                    self.request(BACKUP, t)
+                    self.tick(t)
+                    finish_backup(t + 50)
+                self.request(BACKUP, 1000)
+                self.request(AUDIT, 1000)
+                self.tick(1000)
+                now = 1000
+                for _ in range(2):
+                    if self.host.starts[-1] == BACKUP:
+                        now += 50
+                        state = finish_backup(now)
+                    else:
+                        now += 180
+                        self.host.finish(AUDIT, duration=180)
+                        state = self.tick(now)
+                self.assertEqual(now, 1230)
+                self.assertEqual(state[BACKUP]["last_run"]["verification"], "verified")
+                self.assertEqual(state[BACKUP]["last_run"]["freshness_late_seconds"], late)
+                self.assertEqual(state[AUDIT]["state"], "succeeded")
+                self.assertEqual(state[AUDIT]["first_wait_seconds"], audit_wait)
+
+    def test_freshness_priority_requires_a_target_and_receipt(self):
+        base = {"freshness_seconds": 60, "receipt": {"path": "/out"}, "freshness_boost": 5}
+        for change in ({"freshness_seconds": 0}, {"receipt": None}, {"freshness_boost": True},
+                       {"freshness_boost": 101}, {"freshness_boost": -1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                queue.policy({"jobs": {BACKUP: {**base, **change}}})
+
     def test_long_hold_records_pressure_paging_and_other_active_units(self):
         self.host.data[IMPORT]["ActiveState"] = "active"
         self.request(BACKUP)

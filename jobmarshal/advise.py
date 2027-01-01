@@ -4,7 +4,7 @@ import json
 import time
 from collections import Counter
 
-from . import capacity, evidence, queue, trials
+from . import capacity, evidence, planning, queue, trials
 
 MIN_RUNS = 5
 SLOW_WAIT = 60
@@ -38,7 +38,7 @@ def failures(unit, job, runs):
 
 def memory(unit, job, runs):
     peaks = [r["peak_mib"] for r in runs if r.get("peak_mib")]
-    if len(peaks) < MIN_RUNS:
+    if len(peaks) < MIN_RUNS or any(evidence.memory_kill(r) for r in runs):
         return
     wanted = (max(peaks) * 5 + 3) // 4
     reserved = job["memory_mib"]
@@ -50,6 +50,25 @@ def memory(unit, job, runs):
                          len(peaks), patch={"memory_mib": wanted}, highest_peak_mib=max(peaks), reserved_mib=reserved)
 
 
+def wait_cause(runs):
+    """Count elapsed seconds, including unattributed time in the denominator."""
+    observed = Counter()
+    for run in runs:
+        observed.update(run.get("wait_by_reason", {}))
+    if observed:
+        cause, seconds = observed.most_common(1)[0]
+        if seconds * 2 > sum(r["wait_seconds"] for r in runs):
+            return cause, seconds
+        return None, None
+    # Older hosts only have a category per run. Do not mix units of evidence.
+    categories = Counter(r["held_by"] for r in runs if r.get("held_by"))
+    if categories:
+        cause, count = categories.most_common(1)[0]
+        if count * 2 > len(runs):
+            return cause, None
+    return None, None
+
+
 def waiting(unit, job, runs, calendar):
     waits = [r for r in runs if r.get("wait_seconds") is not None]
     slow = [r for r in waits if r["wait_seconds"] >= SLOW_WAIT]
@@ -59,28 +78,40 @@ def waiting(unit, job, runs, calendar):
             observed = Counter()
             for run in waits:
                 observed.update(run.get("wait_by_reason", {}))
-            yield suggestion(unit, "long_wait", "An unusually long wait can hide behind a low median. "
-                             "Check output age and the longest hold.", len(waits),
+            blocker, seconds = wait_cause(waits)
+            message = f"Longest wait was {longest}s. Check output age and the longest hold."
+            if seconds:
+                message = f"Longest wait was {longest}s. {blocker} accounted for {seconds}s across these runs."
+            yield suggestion(unit, "long_wait", message, len(waits),
                              max_wait_seconds=longest, wait_by_reason=dict(observed),
+                             blocked_by=blocker, blocked_seconds=seconds,
                              total_wait_seconds=sum(r["wait_seconds"] for r in waits))
         return
-    blockers = Counter(r["held_by"] for r in slow if r.get("held_by"))
-    blocker = blockers.most_common(1)[0][0] if blockers else None
+    blocker, seconds = wait_cause(slow)
     median = evidence.percentile([r["wait_seconds"] for r in slow], 50)
     facts = {"slow_runs": len(slow), "median_wait_seconds": median, "blocked_by": blocker}
+    if seconds is not None:
+        facts["blocked_seconds"] = seconds
     if blocker in {"parallel limit", "another managed job is active"}:
-        yield suggestion(unit, "parallel_limit", "Most runs wait for a free slot. Review the limit or allow it to adapt.",
+        yield suggestion(unit, "parallel_limit", "Slots account for most of the delay. Check pressure and "
+                         "competing work before increasing concurrency.", len(waits), **facts)
+    elif blocker in {*capacity.PRESSURES.values(), "available memory", "predicted memory demand",
+                     "available memory after reservations", "swap headroom", "CPU slot limit", "CPU load"}:
+        yield suggestion(unit, "resource_pressure", f"Most delay is under the {blocker} check. "
+                         "Check host measurements and reduce competing work before relaxing limits.",
                          len(waits), **facts)
-    elif calendar and median <= 3600:
+    elif (calendar and median <= 3600 and blocker and
+          (blocker in {"lock", "lane occupied", "protected unit", "protected request"}
+           or blocker.startswith(("time reserved for ", "shared lock reserved by ")))):
         # A later start only helps when the wait is similar every time.
         spread = evidence.percentile([r["wait_seconds"] for r in slow], 90) - evidence.percentile(
             [r["wait_seconds"] for r in slow], 10)
-        if spread <= max(120, median):
+        if spread <= max(120, median) and not job.get("freshness_seconds"):
             minutes = max(1, -(-median // 60))
             yield suggestion(unit, "move_schedule", f"Start about {minutes} min later to miss a regular conflict.",
                              len(waits), **facts, shift_seconds=minutes * 60)
         else:
-            yield suggestion(unit, "contention", "Waits are long and irregular. Shorten the blocking job or split it.",
+            yield suggestion(unit, "contention", "Check the conflicting job and output target before moving the timer.",
                              len(waits), **facts)
     else:
         yield suggestion(unit, "contention", "Most runs wait a long time. Inspect the blocking condition.",
@@ -98,23 +129,32 @@ def outputs(unit, job, runs):
         yield suggestion(unit, "unproven_output", "Success rests on the exit code alone. Add an output check.", len(done))
 
 
-def recommend(config, state, *, calendar_units=(), saved_capacity=None, current_trials=None):
+def recommend(config, state, *, calendar_units=(), saved_capacity=None, current_trials=None, now=None):
+    now = int(time.time()) if now is None else now
     results = []
     for unit, job in sorted(config["jobs"].items()):
-        runs = state.get(unit, {}).get("recent_runs", [])
+        row = state.get(unit, {})
+        forecast = planning.freshness_forecast(job, row, now)
+        if forecast and forecast["slack_seconds"] <= 0:
+            message = (f"Output at risk. Allow {forecast['runtime_budget_seconds']}s for a verified run. "
+                       "Check the current hold before starting competing work.")
+            results.append(suggestion(unit, "freshness_risk", message, forecast["samples"],
+                                      **forecast, hold=row.get("reason")))
+        runs = row.get("recent_runs", [])
         for rule in (failures, memory, outputs):
             results.extend(rule(unit, job, runs))
         results.extend(waiting(unit, job, runs, unit in calendar_units))
         trial = (current_trials or {}).get(unit)
         if isinstance(trial, dict) and trial.get("status") == "kept":
-            results.append(suggestion(unit, "adopt_trial", "A trial measurably helped. Move its values into the policy.",
+            results.append(suggestion(unit, "adopt_trial", "The trial helped this job. Check other jobs and demand before adoption.",
                                       trial["result"]["runs"], patch=trial["patch"], trial_id=trial["id"]))
     if saved_capacity and config.get("adaptive_parallel"):
         shrinks = [c for c in saved_capacity.get("changes", []) if c["to"] < c["from"]]
         if len(shrinks) >= 3:
             results.append(suggestion(None, "capacity_pressure", "Host pressure keeps lowering the parallel limit.",
                                       len(shrinks), last_at=shrinks[-1]["at"]))
-    return results
+    # Show immediate risks before tuning opportunities, with a stable unit order.
+    return sorted(results, key=lambda item: item["kind"] not in {"freshness_risk", "recurring_failure"})
 
 
 def _cli(args):

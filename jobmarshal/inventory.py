@@ -106,7 +106,7 @@ def collect(directory, config, now=None, *, include_journal=True):
     data["trials"] = {"current": saved.get("current", {}), "recent": saved.get("history", [])[-10:]}
     calendar = {unit for unit, rows in timers.items()
                 if any(c["kind"] == "OnCalendar" for t in rows for c in t["cadence"])}
-    data["recommendations"] = advise.recommend(config, snapshot["jobs"], calendar_units=calendar,
+    data["recommendations"] = advise.recommend(config, snapshot["jobs"], calendar_units=calendar, now=now,
                                                saved_capacity=capacity.read(directory),
                                                current_trials=saved.get("current"))
     if include_journal:

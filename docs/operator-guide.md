@@ -136,7 +136,9 @@ timer. Remove that job from the policy after checking the queue.
 
 For a five-minute sync, set `freshness_seconds` to `600` and configure a
 receipt. Run `jobmarshal agent-check` from your monitor. It flags old or
-unknown output even while another attempt is running. A long wait records
+unknown output even while another attempt is running. For queued work,
+[check the time left to refresh the output](improving.md#output-age-and-exceptional-waits)
+before trying a priority boost. A long wait records
 pressure, swap activity and active units. Inspect the evidence before
 changing concurrency.
 

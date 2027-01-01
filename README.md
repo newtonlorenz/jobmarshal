@@ -56,6 +56,8 @@ times depend on your workload and coordination overhead.
 | --- | --- |
 | A backup stalls the morning import | [Preview conflicts in shadow mode](docs/planning.md) before changing any timers. |
 | A job exits successfully but yesterday’s data is still live | [Check a fresh file or a per-run receipt](docs/outcomes.md). |
+| The next sync could finish too late | [Forecast when output will go stale](docs/improving.md#output-age-and-exceptional-waits) and optionally give the queued sync a priority boost. |
+| A faster batch might deliver less work | [Try a reversible policy change](docs/improving.md#try-one-change-and-undo-it-unless-it-helps) and compare verified output, delays and retries. |
 | CI runs out of memory | [Size a parallel step](#github-actions) using CPU and memory limits. |
 | One runner is busy while others sit idle | [Plan a distributed run](#distributed-ci) with past timings and memory peaks. |
 | The same test keeps failing on different branches | [Compare workflow reports](docs/ci-insights.md) from your existing GitHub CLI login. |
