@@ -1,0 +1,15 @@
+{
+  "revision": "example-1",
+  "tasks": [
+    {
+      "id": "queue",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_queue.py"],
+      "seconds": 2, "memory_mib": 192, "priority": 10, "replay_safe": true
+    },
+    {
+      "id": "coordination",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_coordination.py"],
+      "seconds": 1, "memory_mib": 192, "replay_safe": true
+    }
+  ]
+}

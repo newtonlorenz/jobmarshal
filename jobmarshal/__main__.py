@@ -38,6 +38,8 @@ def main():
     from . import advise, calendar_slots, incident, slots, scorecard, trail, trials
     for module in (advise, incident, trials):
         module.register(commands)
+    from . import ci as fleet_ci
+    fleet_ci.register(commands)
     coordination.register(commands)
     trail.register(commands)
     calendar_slots.register(commands)
