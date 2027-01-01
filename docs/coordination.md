@@ -59,6 +59,76 @@ For a fleet entirely on Jobharbour 0.3 use `--legacy-host`. Older hosts expose
 the original memory, disk, lock, exclusivity and timer constraints. Modern
 hosts must supply a live admission decision.
 
+## Plan several services together
+
+Suppose east and west each have one slot. Either can render, but only east
+can build an index. Choosing the emptier machine for each request in turn
+can leave the index waiting. `fleet-plan` looks at both requests together.
+
+Save this as `wave.json`. List the oldest request first. Include only
+replicas that can already run the same workload with the right data.
+
+```json
+{
+  "requests": [
+    {"unit": "render.service", "deadline_seconds": 60,
+     "hosts": {"east": {"seconds": 30, "transfer_seconds": 0},
+               "west": {"seconds": 35, "transfer_seconds": 5}}},
+    {"unit": "index.service",
+     "hosts": {"east": {"seconds": 40, "transfer_seconds": 0}}}
+  ]
+}
+```
+
+```sh
+jobmarshal fleet-plan wave.json --host east --host west
+```
+
+**Read-only.** The command reads each inventory once. It cannot reserve,
+submit, move, cancel or retry work. It plans one set of concurrent starts.
+If both jobs fit as shown, expect `render.service` on west and
+`index.service` on east. Recheck local admission before acting. Running
+`route` separately makes a new single-job decision.
+
+- List **every possible owner** with `--host`. A file cannot add an SSH
+  destination. Any active timer, recurrence, pause, active or unresolved
+  request for that service on a listed host holds it everywhere. Missing,
+  stale, future or duplicate host inventories invalidate the wave. Use
+  `--legacy-host` for the older dispatcher name. Hosts still need an
+  explicit local admission forecast.
+- Supply 1–64 unique services on up to ten hosts. Each host option needs
+  `transfer_seconds`, including zero. With three or more verified success
+  timings in the last eight requests, use the local 75th percentile.
+  Otherwise supply `seconds`. These integer estimates cover up to seven
+  days each. Set an optional positive `deadline_seconds` from planning time.
+- The planner protects local queues, timer reservations, active memory
+  commitments and the current parallel limit. It charges at least one CPU
+  slot and requires a positive memory estimate. Jobs that share a lane,
+  lock, exclusion or dependency cannot share a host in this wave.
+  Required recent successes must still be valid after transfer. A job that
+  requires an upstream receipt stays local because the inventory does
+  not include its expiry.
+- Higher `priority` goes first (0–100, default 50). Within each priority
+  the planner favours more placements, then more deadlines met. Ties
+  favour older requests, less lateness, earlier last finish, less total
+  time and then more resource headroom. It keeps up to 32 alternatives
+  at each step and compares the result with a first-come, highest-score
+  baseline. The search can miss the global optimum.
+
+Read `assignments` beside `baseline.assignments`. Each request shows
+estimates or holds by host. `remaining` shows the capacity left after the
+proposed starts. `preview` exits 0 when all requests fit. `partial` and
+`held` exit 1. Check `slack_seconds` for late finishes even on a full plan.
+A held job with a deadline counts as a forecast miss. Compare finish
+times only for equivalent work. Measure queue delays and real receipts
+for competing work before adopting a change.
+
+For offline replay, save a private JSON object with `as_of` set to the
+Unix time in seconds when collection finished and `snapshots` mapping each
+alias to its unmodified `jobmarshal inventory` output. Run
+`jobmarshal fleet-plan wave.json --replay sample.json`. This checks the
+original timestamps against `as_of` without SSH. Keep inventories private.
+
 ## Size a parallel test step
 
 Use `ci-workers` on a Linux runner just before starting the parallel step.

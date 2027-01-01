@@ -35,8 +35,8 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("/etc/jobmarshal/config.json"))
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/jobmarshal"))
     commands = parser.add_subparsers(dest="command", required=True)
-    from . import advise, calendar_slots, incident, slots, scorecard, trail, trials
-    for module in (advise, incident, trials):
+    from . import advise, calendar_slots, fleet, incident, slots, scorecard, trail, trials
+    for module in (advise, fleet, incident, trials):
         module.register(commands)
     from . import ci as fleet_ci
     fleet_ci.register(commands)
@@ -98,7 +98,7 @@ def main():
     for command in (agent, ui):
         command.add_argument("--legacy-host", action="store_true", help="use the Jobharbour 0.3 remote CLI")
     args = parser.parse_args()
-    if getattr(args, "legacy_host", False) and not args.host:
+    if getattr(args, "legacy_host", False) and not args.host and not getattr(args, "replay", None):
         parser.error("--legacy-host requires --host")
     now = int(time.time())
     try:

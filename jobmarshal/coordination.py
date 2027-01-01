@@ -103,7 +103,7 @@ def worker_capacity(max_workers, worker_mib, reserve_mib, *, proc=Path("/proc"),
             "available_mib": available, "reserve_mib": reserve_mib, "worker_mib": worker_mib}
 
 
-def _candidate(unit, snapshot, legacy):
+def candidate(unit, snapshot, legacy):
     jobs = {job["unit"]: job for job in snapshot["jobs"]}
     job = jobs.get(unit)
     if not job:
@@ -164,7 +164,7 @@ def _candidate(unit, snapshot, legacy):
             "slot_utilisation": active / limit, "load_per_cpu": per_cpu, "pressure": pressures}
 
 
-def _rank(candidates):
+def rank_candidates(candidates):
     # Never compare bytes with ratios or reward an old host for missing PSI.
     relative = all(row["spare_fraction"] is not None for row in candidates)
     common = set(capacity.PRESSURES)
@@ -189,7 +189,7 @@ def route(unit, hosts, *, legacy=False, submit=False, request_id=None, ledger=No
     def sample(host):
         try:
             data = transport(host, "inventory", legacy=legacy)
-            return {**_candidate(unit, data, legacy), "checked_at": data.get("checked_at")}
+            return {**candidate(unit, data, legacy), "checked_at": data.get("checked_at")}
         except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
             return {"held": ["inventory unavailable"], "unknown": True}
 
@@ -204,7 +204,7 @@ def route(unit, hosts, *, legacy=False, submit=False, request_id=None, ledger=No
         leader = None
         if not any(row.get("occupied") or row.get("unknown") for row in candidates.values()):
             eligible = [h for h in hosts if "held" not in candidates[h]]
-            _rank([candidates[h] for h in eligible])
+            rank_candidates([candidates[h] for h in eligible])
             leader = max(eligible, key=lambda h: candidates[h]["score"], default=None)
         return {"unit": unit, "status": "preview" if leader else "held", "host": leader, "candidates": candidates}
 
