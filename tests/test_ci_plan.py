@@ -91,6 +91,15 @@ class Planning(unittest.TestCase):
                 self.assertFalse(result["complete"])
                 self.assertTrue(result["held"][0]["reasons"])
 
+    def test_freshness_accepts_exact_snapshot_limits(self):
+        for checked_at in (NOW - 60, NOW + 5):
+            with self.subTest(checked_at=checked_at):
+                result = preview([task()], [runner(checked_at=checked_at)])
+                self.assertTrue(result["complete"])
+                assignment, = result["assignments"]
+                self.assertEqual((assignment["id"], assignment["runner"]), ("build", "east"))
+                self.assertEqual(result["held"], [])
+
     def test_waiting_for_a_missing_host_does_not_block_independent_tasks(self):
         result = preview([task("gpu", labels=["gpu"]), task("unit")],
                          [runner("gpu", online=False, labels=["gpu"]), runner()])
