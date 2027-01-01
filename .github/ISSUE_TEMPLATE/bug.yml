@@ -1,0 +1,29 @@
+name: Report a bug
+description: Reproduce a wrong scheduling decision, missing result or setup problem.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Use invented jobs, hosts and paths. Leave out raw logs, credentials, dashboard links and private data.
+  - type: input
+    id: environment
+    attributes:
+      label: JobMarshal version and environment
+      placeholder: "Example — 0.14.0, Python 3.12, Linux, two CI runners"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can someone reproduce this?
+      description: Include the smallest synthetic policy or manifest and the command you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened and what did you expect?
+      description: For scheduling problems, include the decision or hold reason and what should have allowed the job to start.
+    validations:
+      required: true

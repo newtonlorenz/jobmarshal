@@ -9,6 +9,8 @@ cli="$work/node_modules/.bin/jobmarshal"
 test "$("$cli" --version)" = "$version"
 "$cli" --config examples/config.json check
 test -s "$work/node_modules/jobmarshal/jobmarshal/web/index.html"
+test ! -d "$work/node_modules/jobmarshal/examples/__pycache__"
+(cd "$work/node_modules/jobmarshal" && python3 -B -m examples.demo >/dev/null)
 # A reviewer can reproduce the single-file release from the installed package.
 ./build.sh "$work/source.pyz"
 TZ=Pacific/Auckland sh "$work/node_modules/jobmarshal/build.sh" "$work/installed.pyz"

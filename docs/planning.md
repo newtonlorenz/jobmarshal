@@ -78,7 +78,7 @@ space never adds to the physical memory budget.
 Move individual entries to `jobs` only after confirming the workload is
 idle, its trigger is controlled and its output is identifiable. Keep the
 original systemd permissions, hard limits and locks. Give each service a
-single starter. Use the calendar timer handoff in the README for wall-clock
+single starter. Use the [calendar timer handoff](operator-guide.md#linux-dispatcher) for wall-clock
 schedules. For a service that repeats after completion, disable its direct
 timer, configure `after_completion_seconds` and seed one request. The next
 request becomes due after the dispatcher observes a terminal outcome plus
