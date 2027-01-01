@@ -1,30 +1,66 @@
 # JobMarshal
 
-JobMarshal queues Linux batch jobs that already run as systemd services. An
-operator can see whether a job is waiting for another unit, a shared lock,
-memory headroom or disk space. When conditions clear, systemd starts the
-existing service under its configured account and resource limits.
+**Keep scheduled Linux jobs from getting in each other’s way.** JobMarshal sits
+between a systemd timer and the service it already runs. It queues a request
+when the machine is busy, explains what is blocking it, and checks the output
+when the job finishes.
 
-## Where to start
+Imagine an archive rebuild and a time-critical import both need the same
+database. Give the import priority, tell JobMarshal about the shared lock,
+and reserve enough time before the next import. The rebuild waits in the
+queue instead of starting a process that spends its timeout waiting for the
+lock. The original service still owns its code, account and resource limits.
 
-- **GitHub Actions** · [Choose a safe worker count](docs/action.md) on a Linux runner with no service installation.
-- **Existing Linux timers** · [Preview a policy](docs/planning.md) before handing over a schedule.
-- **Operations** · [Open the dashboard](#dashboard) or [connect an agent](#monitoring-hook).
-- **Contributors** · [Architecture, test commands and regression cases](CONTRIBUTING.md).
+| If you need to… | Start here |
+| --- | --- |
+| See which jobs would clash without changing a schedule | [Preview admission in shadow mode](docs/planning.md) |
+| Keep a server responsive while background work runs | [Set memory, CPU and I/O limits](docs/planning.md) |
+| Find out why a successful job left stale data | [Verify a file or per-run receipt](docs/outcomes.md) |
+| Supervise several servers from one machine | [Open the private dashboard](#dashboard) |
+| Choose a host for a portable job | [Preview placement over SSH](docs/coordination.md) |
+| Keep a parallel test step within a runner’s resources | [Use the GitHub Action](docs/action.md) |
+| Find repeated test failures across commits | [Inspect CI failures](#investigate-a-missed-job) |
+
+## What changes when you install it?
+
+You choose which timers to connect. Each host keeps its own durable queue.
+Repeated triggers for pending work join the existing request. You can see
+how many triggers were combined, how long the job waited, how much time the
+whole service took and whether it produced evidence of completion.
+
+Use this for repeatable jobs such as imports, backups and indexing. Keep a
+separate event queue when every event needs a distinct execution. Admission
+does not interrupt a running service or move its files to another machine.
+GitHub still assigns runners, handles cancellations and enforces branch checks.
+
+## Try it without changing a schedule
+
+From a source checkout with Python 3.10 or later, validate the example
+policy. The second command is optional and reads your repository through an
+already authenticated GitHub CLI.
+
+```sh
+python3 -m jobmarshal --config examples/config.json check
+python3 -m jobmarshal github OWNER/REPO --limit 20 --runner-details 20 --failure-logs 5
+```
+
+The example checks available memory, disk space, memory pressure and a
+conflicting import service before admitting a backup. Replace the service
+names and thresholds with your own before installing anything.
 
 ## Quick start on macOS or Linux
 
 Download the npm archive and checksum file from the
-[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.12.1).
+[GitHub release](https://github.com/newtonlorenz/jobmarshal/releases/tag/v0.13.0).
 The CLI uses Python 3.10+ from your path. It has no npm dependencies or
 installation scripts. GitHub Actions reporting uses your local GitHub CLI login.
 
 ```sh
-base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.12.1
-curl -fLO "$base/jobmarshal-0.12.1.tgz"
+base=https://github.com/newtonlorenz/jobmarshal/releases/download/v0.13.0
+curl -fLO "$base/jobmarshal-0.13.0.tgz"
 curl -fLO "$base/SHA256SUMS"
-grep '  jobmarshal-0.12.1.tgz$' SHA256SUMS | shasum -a 256 -c - &&
-  npm install -g --offline --ignore-scripts ./jobmarshal-0.12.1.tgz
+grep '  jobmarshal-0.13.0.tgz$' SHA256SUMS | shasum -a 256 -c - &&
+  npm install -g --offline --ignore-scripts ./jobmarshal-0.13.0.tgz
 jobmarshal --version
 jobmarshal github OWNER/REPO --limit 10
 ```
@@ -81,7 +117,7 @@ dispatcher timer references those services so systemd retains their exit
 status after short runs [according to its unit lifecycle rules](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Unit%20Garbage%20Collection).
 This ordering dependency leaves the jobs' launch schedule with the
 dispatcher. Keep the original schedule and persistence settings. Reload systemd and
-restart the timer to apply its new target. Repeat for each opted-in job.
+verify the loaded target and next trigger. Test the switch on a disposable timer first. Restarting a persistent timer can cause an immediate catch-up run. Repeat for each opted-in job.
 
 ```sh
 sudo jobmarshal request example-backup.service
@@ -136,6 +172,21 @@ To take a managed job back to its original schedule, let its dispatched
 work drain, remove its timer drop-in, reload systemd and restart its original
 timer. Remove that job from the policy after checking the queue.
 
+## Monitor freshness and capacity
+
+For a five-minute sync, set `freshness_seconds` to `600` and configure a
+receipt. Run `jobmarshal agent-check` from your monitor. It flags old or
+unknown output even while another attempt is running. A long wait records
+pressure, swap activity and active units. Inspect the evidence before
+changing concurrency.
+
+On a fleet, preview with `jobmarshal route render.service --host east --host west`.
+Only use interchangeable hosts without a local schedule for that service.
+JobMarshal compares remaining memory, available slots, CPU load and pressure,
+and holds placement when it cannot establish ownership from fresh snapshots.
+One coordinator keeps the placement ledger. A lost acknowledgement requires
+investigation before any further action.
+
 ## Adaptive scheduling
 
 Start with [shadow mode and admission rules](docs/planning.md) to compare a
@@ -150,6 +201,8 @@ declaring success and track repeated failures even after a later recovery.
 - [Recommendations, reversible policy trials and incident reports](docs/improving.md)
 
 ## Development
+
+See the [contributor guide](CONTRIBUTING.md) for the architecture and test matrix.
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -170,10 +223,13 @@ jobmarshal calendar --timer import.timer --since 1704067200 --before 1704153600 
 jobmarshal slots import.service --expected calendar.json --submissions triggers.json
 jobmarshal scorecard before.json after.json
 jobmarshal agent-check --watch reader.service --history ~/.local/state/jobmarshal
-jobmarshal github OWNER/REPO --workflow tests.yml --limit 100 --runner-details 20
+jobmarshal github OWNER/REPO --workflow tests.yml --limit 100 --runner-details 20 --failure-logs 5
 ```
 
 Daemon observations can reveal restarts. Check application progress separately.
+Opt in to `--failure-logs N` to group Python test failures by test name,
+exception and a fingerprint of the normalised message. The report separates
+earlier attempts and flags incomplete log coverage. Raw logs stay out of the report.
 Runner details use extra read-only GitHub requests and report partial coverage.
 `runs_without_jobs` lists runs whose complete job response was empty at
 inspection time. Check their status before attributing delays to a runner.

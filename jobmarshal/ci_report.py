@@ -3,9 +3,14 @@
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import lru_cache
+import hashlib
 import json
+import os
 import re
+import selectors
 import subprocess
+import time
 
 
 def elapsed(start, end):
@@ -71,17 +76,18 @@ def advise(groups, repeated, unstable):
     advice.extend({"kind": "unstable_job", "workflow": row["workflow"], "job": row["job"],
                    "message": "Passed and failed on the same commit. Isolate the test before retrying it."} for row in unstable)
     advice.extend({"kind": "recurring_failure", "workflow": row["workflow"], "job": row["job"], "step": row["step"],
-                   "message": "The same step fails in several commits. Fix the shared cause once."}
+                   "message": "Several commits failed in this step. Compare failing tests before assuming a common cause."}
                   for row in repeated if row["commits"] > 1)
     return advice
 
 
-def summarise(jobs):
+def summarise(jobs, *, current_failures=None):
     runners = defaultdict(list)
     failures = defaultdict(set)
     commits = defaultdict(set)
     for job in jobs:
         runners[job.get("runner_name") or "unassigned"].append(job)
+    for job in (jobs if current_failures is None else current_failures):
         if job.get("conclusion") == "failure":
             for step in job.get("steps") or []:
                 if step.get("conclusion") == "failure":
@@ -109,7 +115,113 @@ def summarise(jobs):
             "advice": advise(groups, repeated, unstable)}
 
 
-def inspect(repository, runs):
+# Job logs are opt-in. Read the API response directly, never a saved archive
+# or shell pipeline. Bound both the bytes retained and the read deadline.
+LOG_LIMIT = 2 * 1024 * 1024
+MAX_SIGNATURES = 100
+
+
+@lru_cache(maxsize=1)
+def log_flags():
+    # Recent gh versions reject even piped responses containing ANSI colour.
+    # This stream goes only to our parser. Never copy it to a terminal.
+    help_text = subprocess.run(["gh", "api", "--help"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=5).stdout
+    return ("--allow-escape-sequences",) if b"--allow-escape-sequences" in help_text else ()
+
+
+def read_log(repository, job_id):
+    command = ["gh", "api", *log_flags(), f"repos/{repository}/actions/jobs/{int(job_id)}/logs"]
+    deadline = time.monotonic() + 15
+    with selectors.DefaultSelector() as selector, subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        data = bytearray()
+        try:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while len(data) <= LOG_LIMIT:
+                wait = deadline - time.monotonic()
+                if wait <= 0 or not selector.select(wait):
+                    raise subprocess.TimeoutExpired(command, 15)
+                chunk = os.read(process.stdout.fileno(), min(65536, LOG_LIMIT + 1 - len(data)))
+                if not chunk:
+                    if process.wait(timeout=max(0, deadline - time.monotonic())):
+                        raise OSError("job log unavailable")
+                    break
+                data.extend(chunk)
+        finally:
+            if process.poll() is None:
+                process.kill()
+        return bytes(data)
+
+
+COLOUR = re.compile(rb"\x1b\[[0-9;:]*m")
+STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s+")
+UNITTEST = re.compile(r"^(?:FAIL|ERROR): (test\w*) \(([\w.]{1,240})\)")
+PYTEST = re.compile(r"^(?:FAILED|ERROR) ([\w./-]{1,240}\.py(?:::\w+){1,6})(?:\[.*\])? - (.+)")
+EXCEPTION = re.compile(r"^([\w.]{0,80}(?:Error|Exception)|SystemExit)(?::|$)")
+
+
+def signatures(data):
+    """Recognise Python test identifiers. Never emit tracebacks, parameters or messages."""
+    pending = None
+    found = set()
+    for raw in data.splitlines():
+        line = STAMP.sub("", COLOUR.sub(b"", raw[:4096]).decode("utf-8", "replace")).strip()
+        match = UNITTEST.match(line)
+        if match:
+            name, path = match.groups()
+            pending = path if path.endswith("." + name) else path + "." + name
+            continue
+        match = PYTEST.match(line)
+        if match:
+            pending, line = match.groups()
+            if pending.startswith(("/", "../")):
+                pending = pending.rsplit("/", 1)[-1]
+        if not pending:
+            continue
+        error = EXCEPTION.match(line)
+        if not error and not match:
+            continue
+        # Volatile numbers, paths and quoted values should not split one
+        # failure into a different group for each worker or timestamp.
+        normal = re.sub(r"""'[^']*'|"[^"]*"|(?:https?://|/)[^\s]+|0x[\da-fA-F]+|\d+""", "#", line)
+        digest = hashlib.sha256(" ".join(normal.split()).encode()).hexdigest()[:16]
+        found.add((pending, error[1] if error else "failure", digest))
+        pending = None
+        if len(found) >= MAX_SIGNATURES:
+            break
+    return found
+
+
+def diagnose(repository, jobs, budget):
+    eligible = [job for job in jobs if job.get("conclusion") == "failure"]
+    stats = dict(eligible=len(eligible), sampled=0, unavailable=0, truncated=0, unrecognised=0)
+    groups = defaultdict(set)
+    for job in eligible[:budget]:
+        try:
+            data = read_log(repository, job["id"])
+        except (KeyError, OSError, subprocess.SubprocessError, ValueError, TypeError):
+            stats["unavailable"] += 1
+            continue
+        stats["sampled"] += 1
+        if len(data) > LOG_LIMIT:
+            stats["truncated"] += 1
+            data = data[:LOG_LIMIT].rpartition(b"\n")[0]
+        failures = signatures(data)
+        if not failures:
+            stats["unrecognised"] += 1
+        for test, error, digest in failures:
+            groups[job.get("workflow_name") or "", job["name"], test, error, digest].add(
+                (job["run_id"], job.get("run_attempt") or 1))
+    rows = [{"workflow": flow, "job": name, "test": test, "error": error, "fingerprint": digest,
+             "attempts": [{"run_id": run, "attempt": attempt} for run, attempt in sorted(attempts)]}
+            for (flow, name, test, error, digest), attempts in sorted(groups.items())]
+    return {"failure_logs": stats, "test_failures": sorted(rows, key=lambda x: -len(x["attempts"]))}
+
+
+def inspect(repository, runs, *, failure_logs=0):
+    if type(failure_logs) is not int or not 0 <= failure_logs <= 100:
+        raise ValueError("sample at most 100 logs")
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repository):
         raise ValueError("use OWNER/REPO")
 
@@ -131,6 +243,20 @@ def inspect(repository, runs):
     empty = [{"run_id": int(run["databaseId"]), "status": run.get("status"),
               "conclusion": run.get("conclusion")}
              for run, (jobs, partial) in zip(runs, pages) if not jobs and not partial]
-    return {**summarise([job for jobs, _ in pages for job in jobs]),
+    # filter=all includes previous attempts. Count their runner time but
+    # distinguish their failures from current, actionable failures.
+    earlier, current = [], []
+    for run, (jobs, _) in zip(runs, pages):
+        for job in jobs:
+            if job.get("conclusion") != "failure" or run.get("conclusion") == "cancelled":
+                continue
+            attempt = job.get("run_attempt") or 1
+            if attempt < (run.get("attempt") or 1):
+                earlier.append({"run_id": job["run_id"], "attempt": attempt, "job": job["name"]})
+            else:
+                current.append(job)
+    details = diagnose(repository, current, failure_logs) if failure_logs else {}
+    return {**summarise([job for jobs, _ in pages for job in jobs], current_failures=current),
+            **details, "earlier_failed_attempts": earlier,
             "runs_without_jobs": empty,
             "sampled_runs": len(pages), "partial_runs": sum(partial for _, partial in pages)}

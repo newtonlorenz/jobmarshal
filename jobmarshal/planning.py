@@ -4,10 +4,11 @@ import re
 from graphlib import TopologicalSorter, CycleError
 from pathlib import Path
 
-from . import outcomes, systemd
+from . import capacity, outcomes, systemd
 
 
 DEFAULTS = {
+    "freshness_seconds": 0, "max_io_full_avg60": None, "max_cpu_some_avg60": None, "min_swap_free_mib": 0,
     "lane": "default", "depends_on": {}, "after_completion_seconds": 0,
     "use_exit_clock": False, "after_start_seconds": 0, "boot_delay_seconds": None, "first_delay_seconds": None,
     "max_queue_seconds": 0, "late_policy": "run", "upstream_receipt": None,
@@ -28,6 +29,10 @@ def validate(job):
         isinstance(job["lane"], str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", job["lane"])
         and isinstance(deps, dict) and all(bounded(age, 1, 31536000) for age in deps.values())
         and bounded(job["after_completion_seconds"], 0, 31536000)
+        and bounded(job["freshness_seconds"], 0, 31536000)
+        and bounded(job["min_swap_free_mib"], 0, 10**9)
+        and all(job["max_" + key] is None or capacity.percentage(job["max_" + key])
+                for key in capacity.PRESSURES)
         and bounded(job["memory_mib"], 0, 10**9)
         and bounded(job["cpu_slots"], 0, 65536)
         and (load is None or type(load) in (float, int) and 0 < load <= 100)
@@ -188,6 +193,11 @@ def estimate(job, row, now=None):
     return max(job["memory_mib"], (max(row.get("recent_peaks", []), default=0) * 5 + 3) // 4)
 
 
+def pending_memory(job, row, unit):
+    """MemAvailable already excludes current usage. Reserve only the rest."""
+    return max(0, estimate(job, row) - mib(unit.get("MemoryCurrent")))
+
+
 def overdue(job, row, now):
     """Measure admission delay once per request, independently of retry delays."""
     return (job["max_queue_seconds"] > 0 and row.get("state") == "queued"
@@ -237,11 +247,9 @@ def constraints(name, job, config, state, units, resources, active, now):
                 reasons.append(f"shared lock reserved by {other}")
             if name in peer["block_units"] or other in job["block_units"]:
                 reasons.append(f"conflicts with {other}")
-        # MemAvailable already excludes current usage. Reserve only the rest.
         # A stale estimate can permit a probe at the floor. Once selected,
         # reserve its full historic demand against subsequent candidates.
-        peak = estimate(peer, state.get(other, {}))
-        pending += max(0, peak - mib(units[other].get("MemoryCurrent")))
+        pending += pending_memory(peer, state.get(other, {}), units[other])
         slots += peer["cpu_slots"]
     available = resources.get("available_mib")
     budget = pending + required + config["reserve_mib"]
@@ -253,6 +261,15 @@ def constraints(name, job, config, state, units, resources, active, now):
     if shared and slots > cpus:
         reasons.append("CPU slot limit")
     load = job["max_load_per_cpu"]
-    if load is not None and (not cpus or resources.get("load1") is None or resources["load1"] > load * cpus):
+    measured = resources.get("load1")
+    if load is not None and (not cpus or type(measured) not in (int, float) or not 0 <= measured <= load * cpus):
         reasons.append("CPU load")
+    for key in ("io_full_avg60", "cpu_some_avg60"):
+        maximum = job["max_" + key]
+        value = resources.get(key)
+        if maximum is not None and (not capacity.percentage(value) or value > maximum):
+            reasons.append(capacity.PRESSURES[key])
+    swap = job["min_swap_free_mib"]
+    if swap and not bounded(resources.get("swap_free_mib"), swap, 10**12):
+        reasons.append("swap headroom")
     return reasons

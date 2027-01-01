@@ -192,6 +192,18 @@ class Adaptive(Case):
         return queue.policy({"max_parallel": ceiling, "jobs": {},
                              "adaptive_parallel": {"min": low, "max_memory_full_avg60": 4}})
 
+    def test_burst_observes_reduced_limit_before_any_new_starts(self):
+        config = queue.policy({"max_parallel": 3, "adaptive_parallel": {
+            "min": 1, "max_memory_full_avg60": 5, "max_io_full_avg60": 30},
+            "jobs": {unit: {"lane": unit} for unit in (BACKUP, AUDIT, IMPORT)}})
+        (self.directory / "capacity.json").write_text('{"limit": 3}')
+        for unit in config["jobs"]:
+            self.request(config, 900, unit)
+        self.host.resources = lambda jobs: {"available_mib": 8000, "memory_full_avg60": 1, "io_full_avg60": 50}
+        self.tick(config, 1000)
+        self.assertEqual(len(self.host.starts), 1)
+        self.assertEqual(capacity.read(self.directory)["limit"], 1)
+
     def test_limit_grows_only_with_demand_and_low_pressure(self):
         config, saved = self.config(), {}
         saved = capacity.adjust(config, saved, 0.1, 1000, limited=False)
@@ -445,6 +457,20 @@ class Trials(Case):
 
 
 class Advice(Case):
+    def test_rare_stalls_and_expensive_empty_runs(self):
+        runs = [result(i, duration=70, work_status="no_work", verification="verified") for i in range(10)]
+        runs[-1].update(wait_seconds=1100, wait_by_reason={"memory pressure": 1090})
+        found = advise.recommend(self.policy(), {BACKUP: {"recent_runs": runs}})
+        facts = {item["kind"]: item["evidence"] for item in found}
+        self.assertEqual(facts["long_wait"]["max_wait_seconds"], 1100)
+        self.assertEqual(facts["long_wait"]["wait_by_reason"], {"memory pressure": 1090})
+        self.assertEqual(facts["empty_work"]["seconds"], 700)
+        short = [result(1, duration=0, work_status="no_work", verification="verified")] * 10
+        self.assertNotIn("empty_work", [r["kind"] for r in advise.recommend(
+            self.policy(), {BACKUP: {"recent_runs": short}})])
+        self.assertIn("long_wait", [r["kind"] for r in advise.recommend(
+            self.policy(), {BACKUP: {"recent_runs": [result(1, wait=3600)]}})])
+
     def kinds(self, runs, *, calendar=True, **job):
         config = self.policy(**job)
         found = advise.recommend(config, {BACKUP: {"recent_runs": runs}}, calendar_units={BACKUP} if calendar else ())

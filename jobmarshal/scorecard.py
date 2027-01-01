@@ -108,6 +108,9 @@ def summarise(report):
     waits = measures([r for r in runs if r["attempts"]], "first_wait_seconds")
     completion = measures(runs, "completion_delay_seconds")
     exits = measures(runs, "exit_delay_seconds")
+    unit_delays = measures(runs, "unit_delay_seconds")
+    if len(unit_delays) != len(runs) and any("unit_delay_seconds" in run for run in runs):
+        gaps.append("incomplete_unit_delay")
     costs = measures(rows, "cost_usd")
     pressure = measures(rows, "memory_full_avg60", 100)
     for field, measured, expected in (
@@ -125,6 +128,11 @@ def summarise(report):
         if exit_delay is not None and (exit_delay < run["requested_at"] - run["slot"] + (wait or 0)
                                        or (delay is not None and exit_delay > delay)):
             raise ValueError("exit outside the observed execution window")
+        unit_delay = run.get("unit_delay_seconds")
+        if unit_delay is not None and (unit_delay < run["requested_at"] - run["slot"] + (wait or 0)
+                                       or (exit_delay is not None and unit_delay < exit_delay)
+                                       or (delay is not None and unit_delay > delay)):
+            raise ValueError("unit completion outside the observed execution window")
         if delay is not None and delay < run["requested_at"] - run["slot"] + (wait or 0):
             raise ValueError("completion predates request or first start")
     spend = math.fsum(costs) if len(costs) == len(rows) else None
@@ -142,6 +150,8 @@ def summarise(report):
         "exit_samples": len(exits),
         "exit_mean_seconds": mean(exits),
         "exit_p95_seconds": percentile(exits, 95),
+        "unit_samples": len(unit_delays), "unit_mean_seconds": mean(unit_delays),
+        "unit_p95_seconds": percentile(unit_delays, 95),
         "completion_samples": len(completion), "completion_mean_seconds": mean(completion),
         "completion_p95_seconds": percentile(completion, 95),
         "cost_usd": spend, "usd_per_verified": spend / verified if verified and spend is not None else None,
@@ -169,6 +179,12 @@ def compare(before, after):
                 or old.get("workload") != new.get("workload")):
             row.update(verdict="unmatched", advice="Match schedule, workload and grace period across distinct windows.")
             continue
+        # Legacy reports have no unit transition. Never substitute the main
+        # exit or dispatcher observation for a missing full service finish.
+        for side, other in ((a, b), (b, a)):
+            if (other["unit_samples"] and side["requests"] and not side["unit_samples"]
+                    and "incomplete_unit_delay" not in side["gaps"]):
+                side["gaps"].append("incomplete_unit_delay")
         regressions = row["regressions"]
         if a["committed"] is not None and b["committed"] is not None:
             if b["committed"] < a["committed"]:
@@ -184,7 +200,8 @@ def compare(before, after):
                 regressions.append(field)
         for field in ("late", "retries", "wait_mean_seconds", "wait_p50_seconds", "wait_p95_seconds",
                       "completion_mean_seconds", "completion_p95_seconds", "exit_mean_seconds",
-                      "exit_p95_seconds", "cost_usd", "usd_per_verified", "usd_per_committed",
+                      "exit_p95_seconds", "unit_mean_seconds", "unit_p95_seconds",
+                      "cost_usd", "usd_per_verified", "usd_per_committed",
                       "max_memory_full_avg60"):
             if a[field] is not None and b[field] is not None and b[field] > a[field]:
                 regressions.append(field)

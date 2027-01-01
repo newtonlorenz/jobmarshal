@@ -79,6 +79,8 @@ def main():
     ci.add_argument("--limit", type=int, choices=range(1, 101), metavar="1..100", default=30)
     ci.add_argument("--runner-details", type=int, choices=range(1, 101), metavar="1..100",
                     help="sample job timings and repeated failed steps for the latest N runs")
+    ci.add_argument("--failure-logs", type=int, choices=range(1, 101), metavar="1..100",
+                    help="inspect up to N failed job logs for recurring test failures")
     ui = commands.add_parser("dashboard", help="open a private, live job dashboard")
     ui.add_argument("--host", action="append", default=[], metavar="SSH_ALIAS")
     ui.add_argument("--health-report", action="append", default=[], metavar="HOST=FILE")
@@ -152,9 +154,10 @@ def main():
             return 0
         if args.command == "github":
             result = github(args.repository, args.workflow, args.limit)
-            if args.runner_details:
+            if args.runner_details or args.failure_logs:
                 from . import ci_report
-                result["runner_details"] = ci_report.inspect(args.repository, result["runs"][:args.runner_details])
+                result["runner_details"] = ci_report.inspect(
+                    args.repository, result["runs"][:args.runner_details], failure_logs=args.failure_logs or 0)
         elif args.command == "decisions":
             result = queue.decisions(args.state_dir, args.unit, args.after, args.through, args.limit)
         elif args.command == "feedback":

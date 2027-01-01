@@ -54,8 +54,8 @@ def collect(directory, config, now=None, *, include_journal=True):
     now = int(time.time()) if now is None else now
     ceiling = config["max_parallel"]
     config = trials.overlay(directory, config)
-    config["max_parallel"] = capacity.current(directory, config)
     snapshot = queue.report(directory, config, now)
+    config["max_parallel"] = capacity.current(directory, config, snapshot["resources"], now)
     schedule = systemd.timers()
     names = identifiers(systemd.systemctl("list-unit-files", "--type=timer", "--no-legend", "--plain"))
     # Templates alone have no schedule. The running instances are in list-timers.
@@ -100,7 +100,8 @@ def collect(directory, config, now=None, *, include_journal=True):
         })
     apply_predictions(config, jobs, snapshot, schedule, now)
     data = {"decision_log": 1, "host": socket.gethostname(), "checked_at": now, "resources": snapshot["resources"],
-            "jobs": jobs, "max_parallel": config["max_parallel"], "max_parallel_ceiling": ceiling}
+            "jobs": jobs, "max_parallel": config["max_parallel"], "max_parallel_ceiling": ceiling,
+            "reserve_mib": config["reserve_mib"]}
     saved = trials.read(directory)
     data["trials"] = {"current": saved.get("current", {}), "recent": saved.get("history", [])[-10:]}
     calendar = {unit for unit, rows in timers.items()

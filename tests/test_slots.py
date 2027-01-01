@@ -55,6 +55,18 @@ Iteration #2: Sun 2023-12-31 20:00:00 EST
 
 
 class Slots(unittest.TestCase):
+    def test_main_exit_and_post_command_delays_are_separate(self):
+        events = [event(1, "queued", 10, 10), event(2, "starting", 10, 12, 1),
+                  event(3, "succeeded", 10, 50, 1, verification="verified", completed_at=14, unit_completed_at=45)]
+        row = slots.reconcile(UNIT, [10], events, 60, exclusive=True)["slots"][0]
+        self.assertEqual((row["exit_delay_seconds"], row["unit_delay_seconds"], row["observation_lag_seconds"]),
+                         (4, 35, 5))
+        for bad in (13, 51, None):
+            events[-1]["unit_completed_at"] = bad
+            row = slots.reconcile(UNIT, [10], events, 60, exclusive=True)["slots"][0]
+            self.assertNotIn("unit_delay_seconds", row)
+            self.assertEqual(row["observation_lag_seconds"], 36)
+
     def test_completed_attempts_do_not_inflate_scheduled_opportunities(self):
         decisions = [
             event(1, "queued", 10, 10), event(2, "starting", 10, 12, 1),

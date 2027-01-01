@@ -170,7 +170,7 @@ def record(unit, row, now, *, coalesced=False):
     if row["state"] in TERMINAL | {"uncertain"} and row.get("last_run", {}).get("finished_at") == row.get("finished_at"):
         event["verification"] = row["last_run"].get("verification")
         event["classification"] = row["last_run"].get("classification")
-        for field in ("committed", "work_status", "completed_at"):
+        for field in ("committed", "work_status", "completed_at", "unit_completed_at"):
             if field in row["last_run"]:
                 event[field] = row["last_run"][field]
     # A merged submission is evidence of a trigger, not a new job state.
@@ -206,7 +206,7 @@ def count(row, key, amount=1):
 
 def new_request(row, now):
     kept = ("log_id", "log_cleanup", "logged_through", "log_error", "paused", "last_run", "events",
-            "successful_durations", "consecutive_failures",
+            "successful_durations", "consecutive_failures", "last_verified_at",
             "cooldown_until", "recent_peaks", "peak_observed_at", "batch_size", "totals", "daily", "recent_runs")
     request = {"state": "queued", "requested_at": now, "attempts": 0,
                **{key: row[key] for key in kept if key in row}}
@@ -328,22 +328,34 @@ def reconcile(row, unit, job, boot_id, now, monotonic_us):
         return
     code = int(unit.get("ExecMainStatus", "0") or "0")
     finished = int(unit.get("ExecMainExitTimestampMonotonic", "0") or "0")
-    duration = (finished - stamp) // 1_000_000 if finished >= stamp else None
-    # A late poll does not make the producer's output fresh. Compare the
-    # service and dispatcher on the same boot clock, rounding age upwards.
-    completed_at = None
-    if stamp <= finished <= monotonic_us:
-        row["exit_monotonic_us"] = finished
-        completed_at = now - (monotonic_us - finished + 999_999) // 1_000_000
+
+    # Project each monotonic timestamp onto the same whole-second clock.
+    # An attempt cannot start or finish before we asked systemd to launch it.
+    def wall_time(value):
+        return max(row["started_at"], now - (monotonic_us - value + 999_999) // 1_000_000)
+
+    timing = {"started_at": None, "completed_at": None, "duration_seconds": None}
     if stamp <= monotonic_us:
         row["start_monotonic_us"] = stamp
+        timing["started_at"] = wall_time(stamp)
+    if stamp <= finished <= monotonic_us:
+        # Dependencies age from the producer's exit. A long ExecStartPost
+        # must not make its output fresh again when the service settles.
+        row["exit_monotonic_us"] = finished
+        duration = (finished - stamp) // 1_000_000
+        timing.update(completed_at=wall_time(finished), main_duration_seconds=duration, duration_seconds=duration)
+        # Ignore absent or stale transition timestamps on older managers.
+        inactive = systemd.transition_us(unit, "InactiveEnterTimestampMonotonic")
+        if finished <= inactive <= monotonic_us:
+            entered = systemd.transition_us(unit, "InactiveExitTimestampMonotonic")
+            start = entered if row["baseline"] < entered <= stamp else stamp
+            row["exit_monotonic_us"] = inactive
+            timing.update(unit_completed_at=wall_time(inactive), duration_seconds=(inactive - start) // 1_000_000)
     row.update(result=result, exit_status=code, finished_at=now, last_run={
-        "started_at": now - (monotonic_us - stamp) // 1_000_000 if stamp <= monotonic_us else None,
-        "completed_at": completed_at,
+        **timing,
         "result": result,
         "exit_status": code,
         "finished_at": now,
-        "duration_seconds": duration,
         "wait_seconds": max(0, row["started_at"] - row["requested_at"]),
         "attempt": row["attempts"],
     })
@@ -356,9 +368,17 @@ def reconcile(row, unit, job, boot_id, now, monotonic_us):
     verification = row["last_run"].get("verification")
     if verification in {"verified", "exit_only", "unverified"}:
         keys.append(verification)
-    for key in keys:
-        totals[key] = totals.get(key, 0) + 1
-        count(row, key)
+    increments = dict.fromkeys(keys, 1)
+    if verification == "verified":
+        run = row["last_run"]
+        if run["completed_at"] is not None:
+            row["last_verified_at"] = run["completed_at"]
+        if "work_status" in run:
+            increments[run["work_status"]] = 1
+            increments["committed"] = run["committed"]
+    for key, amount in increments.items():
+        totals[key] = totals.get(key, 0) + amount
+        count(row, key, amount)
 
 
 def decision(name, job, config, state, units, resources, active, timers, now):
@@ -469,8 +489,8 @@ def tick(directory, config, now, backend=systemd):
     installed = config
     with updating(directory, now) as (path, state, now):
         config = trials.overlay(directory, installed)
-        config["max_parallel"] = capacity.current(directory, installed)
         units, resources = sample(config, backend, observe=False)
+        config["max_parallel"] = capacity.current(directory, installed, resources, now)
         jobs = config["jobs"]
         boot_id = backend.boot()
         monotonic_us = backend.monotonic_us()
@@ -524,9 +544,12 @@ def tick(directory, config, now, backend=systemd):
         limited = False
         for selected, proposed in admission_order(config, state, units, resources, timers, now):
             job = jobs[selected]
+            evidence.measure_wait(state[selected], proposed["reasons"], now)
             if proposed["decision"] != "eligible":
                 reason = "; ".join(proposed["reasons"]) or "service active"
                 evidence.note_hold(state[selected], proposed["reasons"])
+                evidence.sample_hold(state[selected], now, boot_id, resources,
+                                     (name for name, unit in units.items() if systemd.busy(unit)))
                 limited |= capacity.only_blocker(proposed["reasons"])
                 if dispatched and reason == "another managed job is active":
                     reason = f"queued behind {dispatched[0]}"
@@ -582,7 +605,7 @@ def adapt(directory, config, state, now, resources, limited):
     killed = any(run.get("finished_at") == now and evidence.memory_kill(run)
                  for run in (row.get("last_run", {}) for row in state.values()))
     updated = capacity.adjust(config, saved, resources.get("memory_full_avg60"), now,
-                              limited=limited, memory_failure=killed)
+                              limited=limited, memory_failure=killed, resources=resources)
     if updated != saved:
         save(directory / f"{capacity.FILE}.json", updated)
 

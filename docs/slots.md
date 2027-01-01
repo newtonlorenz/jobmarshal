@@ -61,10 +61,14 @@ independent trigger receipts whenever merges were possible.
 
 A late submission arrived strictly after the grace period. First wait
 starts at queue submission. Completion delay ends when the dispatcher
-records the outcome. `exit_delay_seconds` ends at the earlier systemd exit
-estimated from the boot clock, rounded down to whole Unix seconds.
-`observation_lag_seconds` measures the gap. A missing or inconsistent exit
-timestamp leaves both fields absent. Scorecards report exit sample count,
+records the outcome. `exit_delay_seconds` ends at the main process exit
+(`completed_at`). When systemd also reports the unit becoming inactive,
+`unit_delay_seconds` ends at that transition (`unit_completed_at`), including
+post-start checks. `observation_lag_seconds` measures the time from the unit
+finishing to the dispatcher recording the result. It uses main exit instead
+if the unit timestamp is unavailable or inconsistent. Without a valid main
+exit all three delays are omitted. Boot-clock readings are projected onto
+whole Unix seconds, bounded below by the dispatch time. Scorecards report exit sample count,
 mean and p95 separately and withhold gains when exit evidence is incomplete.
 Retries stay with their original request. Only
 `verified` counts towards verified output, never a successful exit alone.
@@ -77,3 +81,17 @@ inside the window, an ambiguous request or an absent receipt leaves
 unproven work unknown. A service with no queue record cannot be inspected.
 Exit zero indicates a report was produced, not that every job succeeded.
 Never replay a job on the basis of missing evidence alone.
+
+## Reading workload totals
+
+A verified `jobmarshal/v1` receipt increments `complete` or `no_work` in
+the queue's `daily` and `totals` counters and adds the work count to
+`committed`. A successful file check can count as verified without
+providing any work count. Missing work counters on older records are
+unknown. `last_verified_at` keeps the last verified main exit across
+new requests and failures when the exit time is available.
+
+The recent request records include `wait_by_reason` when the dispatcher
+observed a hold before first launch. Each interval is attributed to the
+first reason at the earlier check, with up to eight distinct categories.
+Unobserved time before the first check and retry delays are excluded.

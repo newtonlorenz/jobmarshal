@@ -66,6 +66,9 @@ def _requests(unit, events, now, first_slot):
             first_start = requested + current.get("first_wait_seconds", 0)
             if type(completed) is int and first_start <= completed <= at:
                 current["completed_at"] = completed
+                settled = event.get("unit_completed_at")
+                if type(settled) is int and completed <= settled <= at:
+                    current["unit_completed_at"] = settled
         if state == "succeeded":
             if not attempt or "first_wait_seconds" not in current:
                 current["status"] = "unknown"
@@ -166,7 +169,9 @@ def reconcile(unit, expected, events, now, *, grace_seconds=30, submissions=None
                 row["completion_delay_seconds"] = row["finished_at"] - slot
             if "completed_at" in row:
                 row["exit_delay_seconds"] = row["completed_at"] - slot
-                row["observation_lag_seconds"] = row["finished_at"] - row["completed_at"]
+                if "unit_completed_at" in row:
+                    row["unit_delay_seconds"] = row["unit_completed_at"] - slot
+                row["observation_lag_seconds"] = row["finished_at"] - row.get("unit_completed_at", row["completed_at"])
             row["retries"] = max(0, row["attempts"] - 1)
         rows.append({**row, "status": status})
     counts = Counter(row["status"] for row in rows)

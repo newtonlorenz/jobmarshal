@@ -2,6 +2,7 @@ import argparse
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,7 +18,7 @@ def snapshot(memory, load=1, legacy=False):
     name = "jobharbour" if legacy else "jobmarshal"
     return {
         "resources": {"available_mib": memory, "load1": load, "cpu_count": 2, "memory_full_avg60": 1},
-        "checked_at": 1000,
+        "checked_at": int(time.time()),
         "jobs": [
             {
                 "unit": UNIT, "managed": True, "state": "idle", "queue": {}, "timers": [],
@@ -64,6 +65,57 @@ class Placement(unittest.TestCase):
         self.assertEqual(preview(), "east")
         self.assertFalse(self.ledger.exists())
         self.assertFalse(self.submissions)
+
+    def test_stale_or_future_peer_cannot_authorise_failover(self):
+        for stamp in (None, int(time.time()) - 61, int(time.time()) + 60):
+            self.hosts["west"]["checked_at"] = stamp
+            self.assertEqual(self.submit()["status"], "held")
+        self.assertFalse(self.submissions)
+
+    def test_local_schedule_owns_the_job_even_when_it_uses_the_queue(self):
+        west = self.hosts["west"]["jobs"][0]
+        west["timers"] = [{"unit": "render.timer", "target": "jobmarshal-request@" + UNIT, "active": "active"}]
+        self.assertEqual(self.submit()["status"], "held")
+        west["timers"].clear()
+        west["policy"]["after_start_seconds"] = 60
+        self.assertEqual(self.submit()["status"], "held")
+        self.assertFalse(self.submissions)
+
+    def test_fleet_ranks_remaining_fraction_after_reserve_and_pressure(self):
+        def preview():
+            return route(UNIT, self.hosts, transport=self.transport)
+
+        west, east = self.hosts["west"], self.hosts["east"]
+        west["resources"].update(available_mib=8192, total_mib=32768, load1=1)
+        east["resources"].update(total_mib=4096)
+        self.assertEqual(preview()["host"], "east")
+        west["resources"]["total_mib"] = 9000
+        self.assertEqual(preview()["host"], "west")
+        west["reserve_mib"] = 5000
+        west["jobs"][0]["shadow"]["predicted_mib"] = 1024
+        plan = preview()
+        self.assertEqual(plan["host"], "east")
+        self.assertEqual(plan["candidates"]["west"]["spare_mib"], 2168)
+        west["reserve_mib"] = 0
+        west["resources"]["io_full_avg60"] = 75
+        east["resources"]["io_full_avg60"] = 1
+        self.assertEqual(preview()["host"], "east")
+        self.assertFalse(self.submissions)
+
+    def test_pending_memory_counts_only_the_unallocated_share_across_versions(self):
+        west = self.hosts["west"]
+        west.update(max_parallel=4)
+        west["resources"].update(available_mib=8192, total_mib=16384)
+        west["jobs"].append({"unit": "other.service", "managed": True, "state": "running",
+                             "policy": {"memory_mib": 3072}, "queue": {},
+                             "systemd": {"MemoryCurrent": str(1024 * 1024 ** 2)}})
+        plan = route(UNIT, self.hosts, transport=self.transport)
+        info = plan["candidates"]["west"]
+        self.assertEqual(info["spare_mib"], 8192 - 2048 - 512)
+        self.assertEqual(info["slot_utilisation"], .25)
+        self.assertEqual(plan["host"], "east")
+        west["resources"]["load1"] = 1
+        self.assertEqual(route(UNIT, self.hosts, transport=self.transport)["host"], "west")
 
     def test_only_eligible_managed_services_on_enabled_dispatchers(self):
         self.hosts["west"]["jobs"][0]["managed"] = False
@@ -265,3 +317,88 @@ class WorkflowAdvice(unittest.TestCase):
         result = {item["id"]: item["action"] for item in advise_ci(runs)}
         self.assertEqual(result, {0: "inspect_failure", 1: "review_retry", 2: "investigate",
                                   3: "inspect_cancellation", 4: "check_gate"})
+
+
+class FailureDiagnostics(unittest.TestCase):
+    def test_log_budget_groups_distinct_tests_and_keeps_old_attempts_out_of_current_failures(self):
+        import json
+        from unittest.mock import patch
+        from jobmarshal import ci_report
+
+        runs = [dict(databaseId=n, attempt=2 if n == 3 else 1, status="completed",
+                     conclusion={3: "success", 4: "cancelled"}.get(n, "failure")) for n in range(1, 6)]
+
+        def jobs(command, **kwargs):
+            n = int(command[-1].split("/runs/")[1].split("/")[0])
+            job = dict(run_id=n, id=100 + n, run_attempt=1, name="tests", workflow_name="Build",
+                       conclusion="failure", head_sha=str(n), steps=[dict(name="suite", conclusion="failure")])
+            return json.dumps({"jobs": [job], "total_count": 1})
+
+        def logs(repository, job_id):
+            self.assertEqual(repository, "example/repo")
+            self.assertIn(job_id, (101, 102))
+            return (f"2026-03-01T10:21:02.321Z FAIL: test_size (tests.cache.Check.test_size)\n"
+                    f"2026-03-01T10:21:02.322Z AssertionError: private note, expected {job_id} items\n"
+                    f"FAILED checks/test_age.py::test_age[private-value] - ValueError: private\n").encode()
+
+        with patch("subprocess.check_output", side_effect=jobs):
+            with patch.object(ci_report, "read_log", side_effect=logs) as fetch:
+                report = ci_report.inspect("example/repo", runs, failure_logs=2)
+                self.assertEqual(fetch.call_count, 2)
+                ci_report.inspect("example/repo", runs)
+                self.assertEqual(fetch.call_count, 2)
+        self.assertNotIn("private", json.dumps(report))
+        self.assertEqual(report["repeated_steps"][0]["runs"], [1, 2, 5])
+        self.assertEqual(report["failure_logs"]["eligible"], 3)
+        self.assertEqual(report["failure_logs"]["sampled"], 2)
+        self.assertEqual(report["earlier_failed_attempts"], [{"run_id": 3, "attempt": 1, "job": "tests"}])
+        groups = report["test_failures"]
+        self.assertEqual({row["test"] for row in groups}, {"tests.cache.Check.test_size", "checks/test_age.py::test_age"})
+        self.assertEqual(groups[0]["attempts"], [{"run_id": 1, "attempt": 1}, {"run_id": 2, "attempt": 1}])
+
+    def test_unavailable_or_oversized_logs_do_not_mask_runner_evidence(self):
+        import json
+        from unittest.mock import patch
+        from jobmarshal import ci_report
+
+        runs = [dict(databaseId=n, attempt=1, conclusion="failure") for n in (1, 2)]
+
+        def jobs(command, **kwargs):
+            n = int(command[-1].split("/runs/")[1].split("/")[0])
+            return json.dumps({"jobs": [dict(run_id=n, id=n, run_attempt=1, name="build", conclusion="failure")],
+                               "total_count": 1})
+
+        with patch("subprocess.check_output", side_effect=jobs), patch.object(
+                ci_report, "read_log", side_effect=[OSError("private"), b"x" * (ci_report.LOG_LIMIT + 1)]):
+            report = ci_report.inspect("example/repo", runs, failure_logs=2)
+        self.assertEqual(report["runners"][0]["failure"], 2)
+        self.assertEqual(report["failure_logs"]["unavailable"], 1)
+        self.assertEqual(report["failure_logs"]["truncated"], 1)
+        self.assertEqual(report["test_failures"], [])
+
+    def test_coloured_job_log_is_parsed_privately_with_new_and_old_github_cli(self):
+        import json
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            gh = Path(directory) / "gh"
+            gh.write_text("""#!/bin/sh
+case "$1 $2" in
+  'run list') echo '[{"databaseId": 1, "attempt": 1, "status": "completed", "conclusion": "failure"}]' ;;
+  'api --help') echo "$SUPPORTED" ;;
+  'api repos/example/repo/actions/runs/'*)
+    echo '{"jobs":[{"run_id":1,"id":2,"name":"checks","conclusion":"failure"}],"total_count":1}' ;;
+  *)
+    [ "$2" = "--allow-escape-sequences" ] && enabled=yes || enabled=no
+    [ "$enabled" = "$EXPECTED" ] || exit 1
+    printf '\\033[31mFAIL: test_add (checks.test_add)\\033[0m\\nAssertionError: private\\n' ;;
+esac
+""")
+            gh.chmod(0o700)
+            for supported, expected in (("", "no"), ("--allow-escape-sequences", "yes")):
+                env = dict(os.environ, PATH=directory, SUPPORTED=supported, EXPECTED=expected)
+                output = subprocess.check_output([sys.executable, "-m", "jobmarshal", "github", "example/repo",
+                                                  "--failure-logs", "1"], env=env, timeout=10)
+                self.assertNotIn(b"private", output)
+                groups = json.loads(output)["runner_details"]["test_failures"]
+                self.assertEqual(groups[0]["test"], "checks.test_add")
