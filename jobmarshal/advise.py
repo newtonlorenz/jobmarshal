@@ -54,6 +54,15 @@ def waiting(unit, job, runs, calendar):
     waits = [r for r in runs if r.get("wait_seconds") is not None]
     slow = [r for r in waits if r["wait_seconds"] >= SLOW_WAIT]
     if len(waits) < MIN_RUNS or len(slow) * 2 < len(waits):
+        longest = max((r["wait_seconds"] for r in waits), default=0)
+        if longest >= (job.get("max_queue_seconds") or 600):
+            observed = Counter()
+            for run in waits:
+                observed.update(run.get("wait_by_reason", {}))
+            yield suggestion(unit, "long_wait", "An unusually long wait can hide behind a low median. "
+                             "Check output age and the longest hold.", len(waits),
+                             max_wait_seconds=longest, wait_by_reason=dict(observed),
+                             total_wait_seconds=sum(r["wait_seconds"] for r in waits))
         return
     blockers = Counter(r["held_by"] for r in slow if r.get("held_by"))
     blocker = blockers.most_common(1)[0][0] if blockers else None
@@ -80,6 +89,11 @@ def waiting(unit, job, runs, calendar):
 
 def outputs(unit, job, runs):
     done = [r for r in runs if r["state"] == "succeeded"]
+    empty = [r for r in done if r.get("verification") == "verified" and r.get("work_status") == "no_work"]
+    seconds = sum(r.get("duration_seconds") or 0 for r in empty)
+    if len(done) >= MIN_RUNS and len(empty) * 2 >= len(done) and seconds >= 300:
+        yield suggestion(unit, "empty_work", "Check for changed inputs before expensive scans. Keep periodic "
+                         "reconciliation.", len(done), empty_runs=len(empty), seconds=seconds)
     if len(done) >= MIN_RUNS and not job["receipt"]:
         yield suggestion(unit, "unproven_output", "Success rests on the exit code alone. Add an output check.", len(done))
 
@@ -98,7 +112,7 @@ def recommend(config, state, *, calendar_units=(), saved_capacity=None, current_
     if saved_capacity and config.get("adaptive_parallel"):
         shrinks = [c for c in saved_capacity.get("changes", []) if c["to"] < c["from"]]
         if len(shrinks) >= 3:
-            results.append(suggestion(None, "capacity_pressure", "Memory pressure keeps lowering the parallel limit.",
+            results.append(suggestion(None, "capacity_pressure", "Host pressure keeps lowering the parallel limit.",
                                       len(shrinks), last_at=shrinks[-1]["at"]))
     return results
 

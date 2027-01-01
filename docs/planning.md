@@ -50,6 +50,29 @@ last decision per service. Schedule the command at your desired frequency.
 An eligible sample is neither a reservation nor evidence that a failure was
 avoided. Validate representative peak and quiet periods before promotion.
 
+## Guard background work under pressure
+
+Begin in shadow mode. For example, a disk-heavy job might use these limits
+after measuring the host through busy periods.
+
+```json
+{"max_io_full_avg60": 15, "max_cpu_some_avg60": 35, "max_load_per_cpu": 1.5}
+```
+
+Linux pressure stall information (PSI) measures time lost waiting for a
+resource. The I/O and memory `full` readings track when all non-idle tasks
+were stalled. CPU `some` tracks when at least one runnable task was waiting
+for CPU time. Each threshold uses a 60-second average in percent, from 0 to
+100. Missing readings hold only jobs that require them. Check for PSI support
+before adopting a threshold. The separate load gate uses one-minute load
+divided by the CPU count.
+
+`min_swap_free_mib` sets a swap headroom floor. Leave it at zero (off) on
+swapless systems. The inventory includes `swap_free_mib` and cumulative
+`swap_in_pages` and `swap_out_pages` since boot. Compare counter differences
+over a known interval on the same boot to assess paging activity. Swap
+space never adds to the physical memory budget.
+
 ## Enabling dispatch
 
 Move individual entries to `jobs` only after confirming the workload is
@@ -59,11 +82,18 @@ single starter. Use the calendar timer handoff in the README for wall-clock
 schedules. For a service that repeats after completion, disable its direct
 timer, configure `after_completion_seconds` and seed one request. The next
 request becomes due after the dispatcher observes a terminal outcome plus
-that delay. Set `use_exit_clock: true` to measure the delay from the actual
-systemd exit on the same boot. Missing exit evidence or a different boot
-falls back to the observation time. Keep native timers for calendar jitter,
+that delay. Set `use_exit_clock: true` to start the delay when the unit
+becomes inactive on the same boot. Older managers without this transition
+use the main process exit. Missing exit evidence or a different boot falls
+back to the observation time. Keep native timers for calendar jitter,
 timezone changes or specific catch-up rules. A pause holds admission, and an uncertain result needs inspection.
 Never redirect a completion-relative timer to a short queue submission unit.
+
+The scheduler learns `duration_seconds` from the full unit lifetime when
+available, including preparation and post-start checks. Missing unit finish
+evidence falls back to the main process duration (`main_duration_seconds`).
+Without a valid main exit no duration is learned. Dependency freshness
+always uses main exit, so a long check cannot refresh an older output.
 
 For start-relative work set `after_start_seconds` instead. On the same boot,
 the interval runs from the actual systemd start of the final attempt on the
@@ -172,7 +202,7 @@ Pin a new ID when the consumer needs a different release.
 ## Optional wake after submission
 
 For frequent eligible work, the dispatcher interval adds queue delay. On
-systemd hosts supporting `OnSuccess=` and `ExecCondition=`, install the
+systemd hosts supporting `ExecStartPost=` and `ExecCondition=`, install the
 following pair **together** from this checkout. Keep the dispatcher timer
 active for retries, reconciliation and recovery. Confirm ordinary timer
 operation and check the unit names first.

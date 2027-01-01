@@ -19,6 +19,11 @@ host and their timer targets.
   Even `sampled` coverage cannot guarantee full retention. `partial` signals
   missing evidence, and `unknown` means no usable records. Separate queries
   cap failures at 4,096 and activations at 20,480 with five seconds each.
+  For up to 512 discovered unit names, including timer targets, the journal
+  filters at source. Managed jobs, their request units and the dispatcher
+  have a separate allowance from other services. Larger inventories share
+  one allowance per event type to bound the command size. See `journal.scoped`.
+  A truncated or failed query still marks coverage incomplete.
   For an otherwise usable sample, a two-second query checks for one PID 1
   record at or before the window start. An observed `boundary` includes
   `boundary_at` but cannot rule out gaps inside the day. A missing record
@@ -113,3 +118,22 @@ dispatch time in `first_start`. After a gap, the agent leaves the wait unknown
 if neither the events nor the live snapshot establish that time. Bursts consume log capacity faster.
 Use `jobmarshal trail export.service --classification coalesced` to inspect
 merged requests. Check for log gaps before assigning scheduled outcomes.
+
+## GitHub Actions failures
+
+```sh
+jobmarshal github OWNER/REPO --limit 50 --runner-details 50 --failure-logs 10
+```
+
+The optional `--failure-logs` flag reads up to the requested number of
+failed jobs from the current attempts using the local GitHub CLI. Earlier
+failed attempts remain visible in `earlier_failed_attempts` and count towards
+runner time. Cancelled workflows are excluded from failure grouping.
+
+JobMarshal reads up to 2 MiB per log with a 15-second deadline. It recognises
+Python unittest and pytest failures and groups them by workflow, job, test,
+error class and a digest of the normalised error message. Compare the listed
+run IDs and attempts to confirm a shared cause. Test identifiers remain in
+the report. Raw messages, tracebacks and test parameters are discarded.
+Check `failure_logs` for unavailable, truncated and unrecognised samples.
+A missing group cannot prove that a test passed.

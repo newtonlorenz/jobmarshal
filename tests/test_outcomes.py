@@ -55,6 +55,7 @@ class Outcomes(unittest.TestCase):
     def test_bound_receipt_checks_identity_counts_cursors_and_explicit_empty_work(self):
         for fields in ({"boot_id": "boot-b"}, {"unit": "another.service"}, {"started_us": 501},
                        {"started_us": 502.0}, {"schema": "other"}, {"committed": 4}, {"failed": True},
+                       {"selected": 2**63, "committed": 2**63},
                        {"status": "partial"}, {"committed_cursor": 98}, {"input_cursor": -1},
                        {"selected": 0, "committed": 0}, {"status": "no_work", "reason": "empty"},
                        {"status": "no_work", "selected": 0, "committed": 0, "reason": "   "}):
@@ -292,3 +293,90 @@ class DurableOutcomes(unittest.TestCase):
         self.assertEqual(result["state"], "succeeded")
         self.assertNotIn("cooldown_until", result)
         self.assertEqual(queue.feedback(self.root)[-1]["verification"], "verified")
+
+    def test_post_command_counts_against_occupancy_but_cannot_refresh_the_main_output(self):
+        from jobmarshal import queue
+        self.config["jobs"][self.unit]["use_exit_clock"] = True
+        self.tick(100)
+        self.host.finish(self.unit, duration=4)
+        unit = self.host.data[self.unit]
+        main_exit = self.host.monotonic_us()
+        unit.update(ActiveState="activating", SubState="start-post")
+        self.host.monotonic_us = lambda: main_exit + 2_000_000
+        self.assertEqual(self.tick(106)["state"], "running")
+        output = self.root / "output"
+        output.write_bytes(b"finished")
+        os.utime(output, (104, 104))
+        unit.update(ActiveState="inactive", InactiveEnterTimestampMonotonic=str(main_exit + 60_000_000))
+        self.host.monotonic_us = lambda: main_exit + 62_000_000
+        result = self.tick(166)
+        self.assertEqual(result["successful_durations"], [64])
+        run = result["last_run"]
+        self.assertEqual((run["main_duration_seconds"], run["duration_seconds"]), (4, 64))
+        self.assertEqual((run["completed_at"], run["unit_completed_at"], run["finished_at"]), (104, 164, 166))
+        self.assertEqual(queue.feedback(self.root)[-1]["unit_completed_at"], 164)
+        self.host.monotonic_us = lambda: main_exit + 69_000_000
+        self.assertEqual(self.tick(173)["state"], "succeeded")
+        self.host.monotonic_us = lambda: main_exit + 70_000_000
+        self.assertEqual(self.tick(174)["state"], "starting")
+
+    def test_stale_or_unset_unit_timestamps_keep_the_main_duration(self):
+        for now, stamp in [(100, "0"), (120, "1"), (140, "[not set]"), (160, "999999999")]:
+            with self.subTest(stamp=stamp):
+                self.tick(now)
+                self.host.finish(self.unit, duration=2)
+                self.host.data[self.unit]["InactiveEnterTimestampMonotonic"] = stamp
+                output = self.root / "output"
+                output.write_bytes(b"finished")
+                os.utime(output, (now + 1, now + 1))
+                run = self.tick(now + 2)["last_run"]
+                self.assertEqual(run["duration_seconds"], 2)
+                self.assertNotIn("unit_completed_at", run)
+
+    def test_subsecond_result_keeps_order_and_cumulative_verified_work(self):
+        from jobmarshal import queue
+        spec = self.config["jobs"][self.unit]["receipt"]
+        spec["contract"] = outcomes.CONTRACT
+        for now, count in [(100, 2), (125, 0), (150, 3)]:
+            self.tick(now)
+            self.host.finish(self.unit, duration=0)
+            unit = self.host.data[self.unit]
+            unit.update(Id=self.unit)
+            start = int(unit["ExecMainStartTimestampMonotonic"])
+            unit["ExecMainExitTimestampMonotonic"] = str(start + 300_000)
+            self.host.monotonic_us = lambda: start + 500_000
+            output = self.root / "output"
+            output.write_text(json.dumps(dict(schema=outcomes.CONTRACT, unit=self.unit, boot_id=self.host.boot(),
+                started_us=start, status="complete" if count else "no_work", reason="empty",
+                selected=count, committed=count, failed=0, input_cursor=7, committed_cursor=7)))
+            os.utime(output, (now, now))
+            result = self.tick(now)
+            run = result["last_run"]
+            self.assertEqual((run["started_at"], run["completed_at"]), (now, now))
+            self.assertNotIn("unit_completed_at", run)
+            self.assertEqual(result["recent_runs"][-1]["committed"], count)
+        for counters in [result["totals"], result["daily"]["1970-01-01"]]:
+            self.assertEqual((counters["complete"], counters["no_work"], counters["committed"]), (2, 1, 5))
+        self.assertEqual(queue.feedback(self.root)[-1]["work_status"], "complete")
+
+    def test_wait_samples_do_not_duplicate_time_and_failure_does_not_refresh_success(self):
+        job = self.config["jobs"][self.unit]
+        job.update(min_available_mib=512, max_memory_full_avg60=5)
+        self.host.free, self.host.pressure = 256, 8
+        self.tick(100)
+        self.host.free = 1024
+        self.tick(105)
+        self.host.pressure = 1
+        self.tick(115)
+        self.host.finish(self.unit, duration=5)
+        output = self.root / "output"
+        output.write_bytes(b"finished")
+        os.utime(output, (120, 120))
+        result = self.tick(120)
+        self.assertEqual(result["recent_runs"][-1]["wait_by_reason"],
+                         {"available memory": 5, "memory pressure": 10})
+        self.assertEqual(self.tick(130)["last_verified_at"], 120)
+        self.host.finish(self.unit, status=1, result="exit-code", duration=5)
+        result = self.tick(135)
+        self.assertEqual(result["last_verified_at"], 120)
+        self.assertNotIn("wait_by_reason", result["recent_runs"][-1])

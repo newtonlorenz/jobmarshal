@@ -1,19 +1,26 @@
-"""Move the parallel limit between fixed bounds using observed memory pressure."""
+"""Move the parallel limit between fixed bounds using observed resource pressure."""
 
 from . import evidence
 
 GROW_AFTER = 300
 SHRINK_AFTER = 60
 FILE = "capacity"
+PRESSURES = {"memory_full_avg60": "memory pressure", "io_full_avg60": "I/O pressure",
+             "cpu_some_avg60": "CPU pressure"}
+
+
+def percentage(value):
+    return type(value) in (float, int) and 0 <= value <= 100
 
 
 def validate(settings, ceiling):
     if settings is None:
         return
-    if (not isinstance(settings, dict) or set(settings) != {"min", "max_memory_full_avg60"}
+    options = {"max_" + key for key in PRESSURES}
+    if (not isinstance(settings, dict) or not {"min", "max_memory_full_avg60"} <= settings.keys()
+            or settings.keys() - options - {"min"}
             or type(settings["min"]) is not int or not 1 <= settings["min"] <= ceiling
-            or type(settings["max_memory_full_avg60"]) not in (int, float)
-            or not 0 < settings["max_memory_full_avg60"] <= 100):
+            or any(not percentage(settings[k]) or not settings[k] for k in options & settings.keys())):
         raise ValueError("invalid adaptive_parallel settings")
 
 
@@ -28,12 +35,18 @@ def read(directory):
             if isinstance(changes, list) else []}
 
 
-def current(directory, config):
+def current(directory, config, resources=None, now=None):
     """An absent or damaged record starts from the safe end of the range."""
     settings = config.get("adaptive_parallel")
     if settings is None:
         return config["max_parallel"]
-    return min(config["max_parallel"], max(settings["min"], read(directory).get("limit", settings["min"])))
+    saved = read(directory)
+    if resources is not None and now is not None:
+        # Apply relief to this burst. Persist it after dispatch with the
+        # normal tuning pass, which also knows whether demand justifies growth.
+        return adjust(config, saved, resources.get("memory_full_avg60"), now,
+                      limited=False, resources=resources)["limit"]
+    return min(config["max_parallel"], max(settings["min"], saved.get("limit", settings["min"])))
 
 
 def only_blocker(reasons):
@@ -41,7 +54,7 @@ def only_blocker(reasons):
     return bool(reasons) and set(reasons) <= {"parallel limit", "another managed job is active"}
 
 
-def adjust(config, saved, pressure, now, *, limited, memory_failure=False):
+def adjust(config, saved, pressure, now, *, limited, memory_failure=False, resources=None):
     """Halve under pressure. Add one only after a job was held by the limit itself."""
     settings = config["adaptive_parallel"]
     low, high = settings["min"], config["max_parallel"]
@@ -51,15 +64,27 @@ def adjust(config, saved, pressure, now, *, limited, memory_failure=False):
     since = since if since >= 0 else GROW_AFTER
     # Two checks within one second see the same finished run.
     memory_failure = memory_failure and since > 0
-    threshold = settings["max_memory_full_avg60"]
-    proposed, reason = limit, None
-    if memory_failure or (pressure is not None and pressure > threshold):
+    samples = {**(resources or {}), "memory_full_avg60": pressure}
+    observed = {}
+    low_pressure = True
+    reason = "memory kill" if memory_failure else None
+    for key, label in PRESSURES.items():
+        maximum = settings.get("max_" + key)
+        if maximum is None:
+            continue
+        value = samples.get(key)
+        observed[key] = value if percentage(value) else None
+        if not percentage(value) or value > maximum / 2:
+            low_pressure = False
+        if percentage(value) and value > maximum and not reason:
+            reason = label
+    proposed = limit
+    if reason:
         if memory_failure or since >= SHRINK_AFTER:
             proposed = max(low, limit // 2)
-            reason = "memory kill" if memory_failure else "memory pressure"
-    elif limited and pressure is not None and pressure <= threshold / 2 and since >= GROW_AFTER:
+    elif limited and low_pressure and since >= GROW_AFTER:
         proposed, reason = min(high, limit + 1), "work held by the parallel limit"
     if proposed == limit:
         return {**saved, "limit": limit}
-    event = {"at": now, "from": limit, "to": proposed, "reason": reason, "memory_full_avg60": pressure}
+    event = {"at": now, "from": limit, "to": proposed, "reason": reason, **observed}
     return {"limit": proposed, "changed_at": now, "changes": [*saved.get("changes", []), event][-32:]}

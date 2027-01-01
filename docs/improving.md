@@ -59,8 +59,11 @@ with a [scorecard](scorecard.md) before drawing a wider conclusion.
 ```
 
 The limit starts at `min`. It rises by one, at most every five minutes, when
-a job was held by the limit alone and memory pressure is below half the
-threshold. It halves above the threshold or after a memory kill. It never
+a job was held by the limit alone and every configured pressure reading is
+at most half its threshold. You can also set `max_io_full_avg60` and
+`max_cpu_some_avg60` alongside the required memory threshold. Use positive
+percentages up to 100. A missing reading prevents growth. The limit halves
+above any configured threshold or after a memory kill. It never
 leaves the range between `min` and `max_parallel`. Lanes, locks and
 reservations still apply. Running jobs are never stopped to meet a lower limit.
 
@@ -84,3 +87,19 @@ the next scheduled request runs normally. It never starts while the service is
 still active, and it does not add an early retry. A request that joined an
 attempt which left no record, as after a reboot, runs once after it. It is rejected with
 `replay_safe: false`. Count `superseded_uncertain` in the daily totals.
+
+## Output age and exceptional waits
+
+Set a job's `freshness_seconds` to the oldest acceptable verified output in
+seconds. Zero disables the alert. Configure a receipt so there is proof.
+The monitoring hook reports `output_age_seconds` and `overdue_seconds`.
+An unknown or future timestamp raises `output_age_unknown`. A stale result
+raises `stale_output`. Neither changes admission or triggers a retry.
+
+After a minute of waiting the latest hold sample includes available memory,
+60-second stall percentages, load, up to eight busy units seen by the
+dispatcher and paging rates when two observations on the same boot allow
+a comparison. Activity alongside a hold does not prove its cause.
+The first observed blocker receives each interval in `wait_by_reason`.
+The adviser highlights a long outlier even when most starts are immediate
+and calls out repeated verified empty runs taking at least five minutes in total.

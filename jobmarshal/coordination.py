@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import queue, remote, systemd
+from . import capacity, planning, queue, remote, systemd
 
 
 def advise_ci(runs):
@@ -111,10 +111,12 @@ def _candidate(unit, snapshot, legacy):
     row = job["queue"]
     if row.get("state", "idle") not in queue.TERMINAL | {"idle"} or systemd.busy(job["systemd"]):
         return {"held": ["existing or uncertain request"], "occupied": True}
+    if any(t["active"] != "inactive" for t in job["timers"]):
+        return {"held": ["local timer owns this service"], "occupied": True}
     if not job["managed"]:
         return {"held": ["unmanaged service"]}
     if job["policy"].get("after_completion_seconds") or job["policy"].get("after_start_seconds"):
-        return {"held": ["completion would schedule another run"]}
+        return {"held": ["local recurrence owns this service"], "occupied": True}
     if row.get("paused") or not systemd.managed(job["systemd"]):
         return {"held": ["paused or incompatible service"]}
     dispatcher = "jobharbour" if legacy else "jobmarshal"
@@ -124,11 +126,9 @@ def _candidate(unit, snapshot, legacy):
         for timer in owner.get("timers", [])
     ):
         return {"held": ["dispatcher unavailable"]}
-    if any(t["active"] == "active" and t["target"] != dispatcher + "-request@" + unit
-           for t in job["timers"]):
-        return {"held": ["timer bypasses the queue"]}
     resources = snapshot["resources"]
-    active = sum(other["managed"] and other["state"] == "running" for other in jobs.values())
+    running = [other for other in jobs.values() if other["managed"] and other["state"] == "running"]
+    active = len(running)
     shadow = job.get("shadow") or {}
     if legacy and "shadow" not in job:
         policy = job["policy"]
@@ -147,10 +147,35 @@ def _candidate(unit, snapshot, legacy):
         return {"held": ["available memory unknown"]}
     load, cpus = resources.get("load1"), resources.get("cpu_count")
     per_cpu = load / cpus if queue.number(load, 0, 10**9) and queue.integer(cpus, 1, 10**7) else None
-    required = max(job["policy"].get("min_available_mib", 0), shadow.get("predicted_mib", 0))
-    room = max(0, available - required)
-    score = room / (1 + active + (per_cpu if per_cpu is not None else 1))
-    return {"score": round(score, 2), "spare_mib": room, "managed_running": active, "load_per_cpu": per_cpu}
+    # MemAvailable already excludes current usage. Reserve any unsatisfied
+    # commitments using the same peak estimates as local admission.
+    pending = sum(planning.pending_memory(other["policy"], other["queue"], other["systemd"])
+                  for other in running if (other.get("policy") or {}).get("memory_mib"))
+    required = max(job["policy"].get("min_available_mib", 0),
+                   shadow.get("predicted_mib", 0) + snapshot.get("reserve_mib", 0))
+    room = max(0, available - pending - required)
+    total = resources.get("total_mib")
+    fraction = room / total if queue.integer(total, available, 10**12) else None
+    limit = snapshot.get("max_parallel", 1)
+    if not queue.integer(limit, 1, 64):
+        raise ValueError("invalid dispatch limit")
+    pressures = {k: resources[k] for k in capacity.PRESSURES if capacity.percentage(resources.get(k))}
+    return {"spare_mib": room, "spare_fraction": fraction, "managed_running": active,
+            "slot_utilisation": active / limit, "load_per_cpu": per_cpu, "pressure": pressures}
+
+
+def _rank(candidates):
+    # Never compare bytes with ratios or reward an old host for missing PSI.
+    relative = all(row["spare_fraction"] is not None for row in candidates)
+    common = set(capacity.PRESSURES)
+    for row in candidates:
+        common.intersection_update(row["pressure"])
+    for row in candidates:
+        room = row["spare_fraction"] if relative else row["spare_mib"]
+        load = row["load_per_cpu"]
+        stall = max((row["pressure"][key] for key in common), default=0) / 100
+        score = room * (1 - stall) / (1 + row["slot_utilisation"] + (load if load is not None else 1))
+        row["score"] = round(score, 8)
 
 
 def route(unit, hosts, *, legacy=False, submit=False, request_id=None, ledger=None, transport=remote.ssh):
@@ -163,16 +188,23 @@ def route(unit, hosts, *, legacy=False, submit=False, request_id=None, ledger=No
 
     def sample(host):
         try:
-            return _candidate(unit, transport(host, "inventory", legacy=legacy), legacy)
+            data = transport(host, "inventory", legacy=legacy)
+            return {**_candidate(unit, data, legacy), "checked_at": data.get("checked_at")}
         except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError):
             return {"held": ["inventory unavailable"], "unknown": True}
 
     def plan():
         with ThreadPoolExecutor(max_workers=5) as pool:
             candidates = dict(zip(hosts, pool.map(sample, hosts)))
+        # Check again against coordinator time once the slowest peer replies.
+        now = int(time.time())
+        for host, row in candidates.items():
+            if not row.get("unknown") and not queue.integer(row["checked_at"], now - 60, now + 5):
+                candidates[host] = {"held": ["missing, stale or future inventory"], "unknown": True}
         leader = None
         if not any(row.get("occupied") or row.get("unknown") for row in candidates.values()):
-            eligible = [h for h in hosts if "score" in candidates[h]]
+            eligible = [h for h in hosts if "held" not in candidates[h]]
+            _rank([candidates[h] for h in eligible])
             leader = max(eligible, key=lambda h: candidates[h]["score"], default=None)
         return {"unit": unit, "status": "preview" if leader else "held", "host": leader, "candidates": candidates}
 

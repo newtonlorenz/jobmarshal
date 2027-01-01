@@ -40,6 +40,14 @@ and timing results but cannot establish improvement without these guardrails.
 - Queue wait runs from request to first start. Completion delay runs from
   nominal slot time through the recorded terminal decision, including timer
   jitter and reconciliation. Percentiles use nearest rank over measured rows.
+- Compare the main process exit (`exit_delay_seconds`) with the full unit
+  finish (`unit_delay_seconds`), both measured from the nominal slot. A long
+  `ExecStartPost` can delay the latter even when the main command is quick.
+  The scorecard reports `unit_samples`, `unit_mean_seconds` and
+  `unit_p95_seconds`. When both windows omit unit timing entirely, older
+  comparisons keep their verdict and the two time estimates remain null.
+  Once supplied, missing or explicitly null unit delays make the comparison
+  incomplete. Neither the main exit nor the observation substitutes for them.
 - A gap, outstanding request, uncertain effect, exit-only result or missing
   measurement yields `incomplete`. On incomplete windows, `regressions`
   lists differences in available observations only. Investigate gaps before
@@ -47,7 +55,7 @@ and timing results but cannot establish improvement without these guardrails.
 - Less committed work, fewer productive slots, a lower verified rate or
   first-attempt count, more failed, missed, late,
   cancelled, deferred or coalesced work, more retries, higher mean or p95
-  queue wait, service exit delay or completion delay, higher median queue
+  queue wait, main exit delay, full unit delay or completion delay, higher median queue
   wait, higher spend, unit cost or peak pressure
   yields `regression` on complete windows. There is no tolerance for an
   increase. Review the underlying cases before any rollback.

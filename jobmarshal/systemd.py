@@ -12,6 +12,7 @@ from pathlib import Path
 PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Job", "Result",
     "Type", "Restart", "RemainAfterExit", "ExecMainStartTimestampMonotonic",
+    "InactiveExitTimestampMonotonic", "InactiveEnterTimestampMonotonic",
     "ExecMainExitTimestampMonotonic", "ExecMainCode", "ExecMainStatus",
     "MemoryCurrent", "MemoryHigh", "MemoryMax", "MemoryPeak", "NRestarts", "CPUUsageNSec", "SuccessExitStatus",
 )
@@ -61,6 +62,12 @@ def managed(row):
     )
 
 
+def transition_us(unit, field):
+    """Optional systemd timestamp. Unset or unsupported values are not evidence."""
+    value = str(unit.get(field, ""))
+    return int(value) if len(value) <= 20 and value.isdecimal() else 0
+
+
 def monotonic_us():
     return time.monotonic_ns() // 1000
 
@@ -86,25 +93,43 @@ def lock_holder(path):
     return {"held": False}
 
 
-def resources(jobs):
+def counters(path, keys, scale=1):
+    values = dict.fromkeys(keys.values())
+    try:
+        for line in path.read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] in keys and fields[1].isdigit():
+                values[keys[fields[0]]] = int(fields[1]) // scale
+    except (OSError, ValueError):
+        pass
+    return values
+
+
+def psi(path, mode):
+    try:
+        for line in path.read_text().splitlines():
+            if line.startswith(mode + " "):
+                values = dict(part.split("=", 1) for part in line.split()[1:])
+                value = float(values["avg60"])
+                if 0 <= value <= 100:
+                    return value
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def resources(jobs, *, proc=Path("/proc")):
     """Missing signals stay visible and hold jobs that depend on them."""
-    result = {"available_mib": None, "memory_full_avg60": None, "disks_mib": {}, "locks": {}}
-    result["cpu_count"] = os.cpu_count()
-    result["load1"] = None
+    result = {"disks_mib": {}, "locks": {}, "cpu_count": os.cpu_count(), "load1": None}
     try:
         result["load1"] = os.getloadavg()[0]
     except OSError:
         pass
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                result["available_mib"] = int(line.split()[1]) // 1024
-        for line in Path("/proc/pressure/memory").read_text().splitlines():
-            if line.startswith("full "):
-                values = dict(part.split("=", 1) for part in line.split()[1:])
-                result["memory_full_avg60"] = float(values["avg60"])
-    except OSError:
-        pass
+    result.update(counters(proc / "meminfo", {"MemTotal:": "total_mib", "MemAvailable:": "available_mib",
+                                               "SwapFree:": "swap_free_mib"}, 1024))
+    result.update(counters(proc / "vmstat", {"pswpin": "swap_in_pages", "pswpout": "swap_out_pages"}))
+    for resource, mode in (("memory", "full"), ("io", "full"), ("cpu", "some")):
+        result[f"{resource}_{mode}_avg60"] = psi(proc / "pressure" / resource, mode)
     for path in {path for job in jobs for path in job["min_free_mib"]}:
         try:
             result["disks_mib"][path] = shutil.disk_usage(path).free // (1024 ** 2)

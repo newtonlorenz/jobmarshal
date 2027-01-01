@@ -216,3 +216,31 @@ class Journal(unittest.TestCase):
         self.assertEqual(self.problems(failed(100) + failed(200)), ["repeated_service_failure"])
         self.job["state"] = "scheduled"
         self.assertEqual(self.problems(failed(100) + failed(200), started(50)), [])
+
+    def test_busy_unrelated_services_cannot_crowd_out_managed_timer_activations(self):
+        def read(argv, **kwargs):
+            if "--lines=1" in argv:
+                records = started(90000)
+            elif "MESSAGE_ID=" + telemetry.UNIT_FAILED in argv:
+                records = b""
+            elif "UNIT=" + TARGET in argv:
+                self.assertIn("UNIT=" + UNIT, argv)
+                self.assertNotIn("UNIT=busy.service", argv)
+                records = started(600, TARGET)
+            else:
+                records = started(1, "busy.service") * (telemetry.LIMITS[telemetry.UNIT_STARTED] + 1)
+            return subprocess.CompletedProcess(argv, 0, stdout=records)
+
+        with patch("subprocess.run", side_effect=read):
+            report = telemetry.collect([self.job, {"unit": "busy.service"}], NOW)
+        self.assertEqual(report["activity"][TARGET]["activations"], 1)
+        self.assertEqual(report["journal"]["coverage"], "partial")
+        self.assertEqual(report["journal"]["truncated"], ["activations"])
+
+    def test_post_start_work_is_included_in_recurrence_deadline(self):
+        self.job.update(policy={"after_completion_seconds": 120, "use_exit_clock": True}, timers=[])
+        self.job["queue"] = {"state": "succeeded", "finished_at": NOW - 10,
+                             "last_run": {"completed_at": NOW - 900, "unit_completed_at": NOW - 20}}
+        self.assertEqual(self.problems(), [])
+        del self.job["queue"]["last_run"]["unit_completed_at"]
+        self.assertEqual(self.problems(), ["overdue_recurrence"])

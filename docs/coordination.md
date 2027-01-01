@@ -16,10 +16,20 @@ jobmarshal route render.service --host east --host west
 
 The operator checks each host over SSH using the same fixed executable and
 non-interactive sudo as the dashboard. It considers managed, idle, eligible
-services with a live dispatcher. It holds the request if inventory is missing
-or the same work is active or uncertain on any listed host. A job that
-automatically schedules itself after completion cannot be routed. It ranks the
-remaining hosts by spare memory, discounting busy CPUs and running jobs.
+services with a live dispatcher. Every listed host must return a fresh inventory.
+Keep clocks synchronised. Samples older than 60 seconds or more than five
+seconds ahead of the coordinator hold the entire request, as do missing
+timestamps, unreachable hosts and work already active or uncertain on any
+listed host. An active local timer (including a queue submission timer)
+or automatic recurrence also holds the entire request. Choose a single
+scheduling owner before enabling routing.
+
+Each candidate shows spare MiB after the predicted job demand, host reserve
+and outstanding memory commitments. The ranking compares the fraction of total
+RAM left, discounting busy dispatcher slots, one-minute load per CPU and the
+highest common 60-second CPU, memory or I/O stall percentage. Mixed-version
+fleets use spare MiB if total RAM is missing and compare only pressure signals
+available across all eligible hosts. A job's own resource gates still apply.
 A tied score favours the alphabetically first alias. JobMarshal rechecks local
 admission before starting work. A preview never reserves capacity.
 

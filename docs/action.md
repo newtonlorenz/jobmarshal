@@ -8,7 +8,7 @@ already installed, add these steps after checkout and dependency setup.
 ```yaml
 - name: Measure runner capacity
   id: capacity
-  uses: newtonlorenz/jobmarshal@v0.12.1
+  uses: newtonlorenz/jobmarshal@v0.13.0
   with:
     max-workers: 8
     worker-mib: 768

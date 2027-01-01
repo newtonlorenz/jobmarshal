@@ -148,7 +148,7 @@ def check_contract(obj, row, unit, retry):
     if status not in ("complete", "no_work") or "retry_after_seconds" in obj or "no_effect" in obj:
         raise ReceiptError("receipt reported incomplete work")
     for field in ("selected", "committed", "failed", "input_cursor", "committed_cursor"):
-        if type(obj.get(field)) is not int or obj[field] < 0:
+        if type(obj.get(field)) is not int or not 0 <= obj[field] < 2**63:
             raise ReceiptError("invalid receipt counts or cursors")
     if obj["failed"] or obj["committed"] != obj["selected"] or obj["committed_cursor"] != obj["input_cursor"]:
         raise ReceiptError("receipt reports uncommitted work")

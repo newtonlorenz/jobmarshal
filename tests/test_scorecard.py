@@ -65,6 +65,38 @@ class Scorecard(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.comparison()
 
+    def test_post_start_delay_can_regress_with_unchanged_main_exit_and_observation(self):
+        for report in (self.before, self.after):
+            for slot in report["slots"]:
+                slot["unit_delay_seconds"] = 8
+        self.after["slots"][0]["unit_delay_seconds"] = 10
+        result = self.comparison()
+        self.assertEqual(result["verdict"], "regression")
+        self.assertEqual(result["regressions"], ["unit_mean_seconds", "unit_p95_seconds"])
+        self.assertEqual(result["after"]["unit_samples"], 3)
+        self.assertAlmostEqual(result["after"]["unit_mean_seconds"], 26 / 3)
+        for delay in (6, 11, True, float("nan")):
+            with self.subTest(delay=delay), self.assertRaises(ValueError):
+                self.after["slots"][0]["unit_delay_seconds"] = delay
+                self.comparison()
+
+    def test_optional_unit_timing_preserves_old_reports_but_flags_partial_comparisons(self):
+        result = self.comparison()
+        self.assertEqual(result["verdict"], "observed_gain")
+        self.assertIsNone(result["before"]["unit_mean_seconds"])
+        self.assertEqual(result["before"]["unit_samples"], 0)
+        self.after["slots"][0]["unit_delay_seconds"] = None
+        self.assertEqual(self.comparison()["verdict"], "incomplete")
+        for slot in self.after["slots"]:
+            slot["unit_delay_seconds"] = 9
+        result = self.comparison()
+        self.assertIn("incomplete_unit_delay", result["before"]["gaps"])
+        self.assertEqual(result["verdict"], "incomplete")
+        for slot in self.before["slots"]:
+            slot["unit_delay_seconds"] = 9
+        del self.after["slots"][1]["unit_delay_seconds"]
+        self.assertEqual(self.comparison()["verdict"], "incomplete")
+
     def test_empty_success_is_visible_but_cannot_create_a_gain(self):
         self.after = window(86400, ("verified", "no_work", "verified"))
         row = self.comparison()

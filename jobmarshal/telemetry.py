@@ -1,6 +1,7 @@
 """Read bounded service-manager metadata without reading workload messages."""
 
 from io import BytesIO
+from itertools import product
 import json
 import re
 import subprocess
@@ -28,12 +29,13 @@ RESULTS = {
 }
 
 
-def read_records(message_id, start, end, limit):
+def read_records(message_id, start, end, limit, units=()):
     # Separate budgets keep high-frequency successful jobs from displacing failures.
     command = (
         "journalctl", "--system", "--no-pager", "--quiet", "--reverse", "--output=json",
         "--output-fields=MESSAGE_ID,UNIT,UNIT_RESULT,JOB_TYPE,JOB_RESULT", f"--lines={limit + 1}",
         f"--since=@{start}", f"--until=@{end}", "_PID=1", f"MESSAGE_ID={message_id}",
+        *(f"UNIT={name}" for name in sorted(units)),
     )
     return subprocess.run(command, check=True, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, timeout=5).stdout
@@ -55,7 +57,7 @@ def read_boundary(start):
     return stamp // 1_000_000
 
 
-def collect(jobs, now, read=read_records, boundary=read_boundary):
+def collect(jobs, now, read=None, boundary=read_boundary):
     """Report observed manager events, never infer workload success from them."""
     names = {job["unit"] for job in jobs}
     names.update(timer["target"] for job in jobs for timer in job.get("timers", []) if timer.get("target"))
@@ -64,16 +66,33 @@ def collect(jobs, now, read=read_records, boundary=read_boundary):
     start = now - DAY
     journal = {"window_start": start, "window_end": now, "oldest_at": None, "rows": 0,
                "truncated": [], "unavailable": [], "invalid": 0}
-    for message_id, limit in LIMITS.items():
+    # Give managed services and their request units a separate budget. Keep
+    # very large inventories bounded to the original unfiltered fallback
+    # instead of risking an oversized journalctl argument list.
+    managed = {job["unit"] for job in jobs if job.get("managed")}
+    managed.update(names & {"jobmarshal.service", "jobharbour.service"})
+    managed.update(timer["target"] for job in jobs if job.get("managed")
+                   for timer in job.get("timers", []) if timer.get("target"))
+    scopes = [names]
+    journal["scoped"] = read is None and 0 < len(names) <= 512
+    if journal["scoped"]:
+        scopes = [scope for scope in (managed, names - managed) if scope]
+    for message_id, scope in product(LIMITS, scopes):
+        limit = LIMITS[message_id]
         kind = "failures" if message_id == UNIT_FAILED else "activations"
         try:
-            records = read(message_id, start, now, limit)
+            if read is None:
+                records = read_records(message_id, start, now, limit, scope if journal["scoped"] else ())
+            else:
+                records = read(message_id, start, now, limit)
         except (OSError, subprocess.SubprocessError):
-            journal["unavailable"].append(kind)
+            if kind not in journal["unavailable"]:
+                journal["unavailable"].append(kind)
             continue
         for index, line in enumerate(BytesIO(records)):
             if index >= limit:
-                journal["truncated"].append(kind)
+                if kind not in journal["truncated"]:
+                    journal["truncated"].append(kind)
                 break
             try:
                 entry = json.loads(line)
@@ -87,7 +106,7 @@ def collect(jobs, now, read=read_records, boundary=read_boundary):
             journal["rows"] += 1
             oldest = journal["oldest_at"]
             journal["oldest_at"] = at if oldest is None else min(oldest, at)
-            if unit not in names:
+            if unit not in scope:
                 continue
             if message_id == UNIT_STARTED and (entry.get("JOB_TYPE") != "start" or entry.get("JOB_RESULT") != "done"):
                 continue
@@ -139,7 +158,8 @@ def timer_issues(job, activity, now):
     interval = policy.get("after_completion_seconds")
     base = finished
     if policy.get("use_exit_clock"):
-        base = (row.get("last_run") or {}).get("completed_at") or finished
+        last = row.get("last_run") or {}
+        base = last.get("unit_completed_at") or last.get("completed_at") or finished
     due = base + interval if interval and base else None
     if policy.get("after_start_seconds") and finished:
         started = (row.get("last_run") or {}).get("started_at") or finished

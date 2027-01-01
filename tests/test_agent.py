@@ -24,6 +24,20 @@ class AgentCheck(unittest.TestCase):
         self.job["queue"] = row
         return assess(self.snapshot, [self.unit], 600)
 
+    def test_freshness_survives_failure_and_flags_unknown_proof(self):
+        self.job["policy"] = {"freshness_seconds": 600}
+        self.assertEqual(self.check()["issues"][0]["problem"], "output_age_unknown")
+        ok = self.check(state="succeeded", last_run={"verification": "verified", "completed_at": 1400})
+        self.assertEqual(ok["issues"], [])
+        self.assertEqual(ok["decisions"][0]["output_age_seconds"], 600)
+        stale = self.check(state="running", started_at=1900, last_verified_at=1300)
+        self.assertEqual(stale["issues"][0]["problem"], "stale_output")
+        self.assertEqual(stale["decisions"][0]["overdue_seconds"], 100)
+        self.assertEqual(self.check(last_verified_at=2020)["issues"][0]["problem"], "output_age_unknown")
+        self.assertEqual(self.check(state="succeeded", last_run={"verification": "exit_only",
+                                                               "completed_at": 1950})["issues"][0]["problem"],
+                         "output_age_unknown")
+
     def test_failed_decision_storage_preserves_live_advice(self):
         result = self.check(state="queued", requested_at=1800, log_error=True)
         self.assertEqual(result["issues"][0]["problem"], "decision_log_unavailable")

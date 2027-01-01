@@ -82,6 +82,24 @@ class QueueTests(unittest.TestCase):
     def tick(self, now):
         return queue.tick(self.directory, self.config, now, self.host)
 
+    def test_long_hold_records_pressure_paging_and_other_active_units(self):
+        self.host.data[IMPORT]["ActiveState"] = "active"
+        self.request(BACKUP)
+        resources = self.host.resources([])
+        self.host.resources = lambda jobs: dict(resources)
+        resources.update(io_full_avg60=35, swap_out_pages=100)
+        self.tick(100)
+        resources.update(swap_out_pages=400)
+        row = self.tick(160)[BACKUP]
+        sample = row["hold_sample"]
+        self.assertEqual(sample["swap_out_pages_per_second"], 5)
+        self.assertEqual(sample["io_full_avg60"], 35)
+        self.assertEqual(sample["active_units"], [IMPORT])
+        self.host.data[IMPORT]["ActiveState"] = "inactive"
+        self.tick(180)
+        self.host.finish(BACKUP)
+        self.assertEqual(self.tick(220)[BACKUP]["recent_runs"][-1]["hold_sample"], sample)
+
     def test_waiting_dispatcher_samples_clock_after_lock(self):
         import fcntl
         from threading import Event
@@ -183,6 +201,67 @@ class QueueTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 queue.policy({"jobs": {BACKUP: {"upstream_receipt": {
                     k: v for k, v in spec.items() if k != key}}}})
+
+    def test_linux_pressure_and_swap_are_sampled_independently(self):
+        root = self.directory
+        (root / "pressure").mkdir()
+        (root / "meminfo").write_text("MemTotal: 8192000 kB\nMemAvailable: 4096000 kB\nSwapFree: 204800 kB\n")
+        (root / "pressure/io").write_text("some avg60=90.2\nfull avg60=12.3\n")
+        (root / "pressure/cpu").write_text("some avg60=32.1\n")
+        (root / "pressure/memory").write_text("full avg60=nan\n")
+        (root / "vmstat").write_text("pswpin 45\npswpout 66\n")
+        stats = systemd.resources([], proc=root)
+        self.assertEqual((stats["total_mib"], stats["available_mib"], stats["swap_free_mib"]), (8000, 4000, 200))
+        self.assertEqual((stats["io_full_avg60"], stats["cpu_some_avg60"]), (12.3, 32.1))
+        self.assertEqual((stats["swap_in_pages"], stats["swap_out_pages"]), (45, 66))
+        self.assertIsNone(stats["memory_full_avg60"])
+
+    def test_background_pressure_gates_hold_missing_signals_and_resume(self):
+        self.config = queue.policy({"jobs": {BACKUP: {
+            "max_io_full_avg60": 10, "max_cpu_some_avg60": 25, "min_swap_free_mib": 100,
+        }}})
+        self.request(BACKUP)
+        samples = self.host.resources([])
+        self.host.resources = lambda jobs: samples
+        for changes in ({}, {"io_full_avg60": 11, "cpu_some_avg60": 26, "swap_free_mib": 90}):
+            samples.update(changes)
+            self.assertEqual(self.tick(100)[BACKUP]["reason"], "I/O pressure; CPU pressure; swap headroom")
+            self.assertFalse(self.host.starts)
+        samples.update(io_full_avg60=10, cpu_some_avg60=25, swap_free_mib=100)
+        self.assertEqual(self.tick(110)[BACKUP]["state"], "starting")
+
+    def test_io_pressure_scales_down_and_missing_samples_prevent_growth(self):
+        from jobmarshal import capacity
+        config = queue.policy({"max_parallel": 6, "adaptive_parallel": {
+            "min": 1, "max_memory_full_avg60": 4, "max_io_full_avg60": 10, "max_cpu_some_avg60": 20,
+        }})
+        saved = {"limit": 4}
+        for signals, expected in (({}, 4), ({"cpu_some_avg60": 30}, 2),
+                                  ({"io_full_avg60": 20}, 2), ({"io_full_avg60": 2, "cpu_some_avg60": 1}, 5)):
+            self.assertEqual(capacity.adjust(config, saved, 0, 900, limited=True, resources=signals)["limit"],
+                             expected)
+        for key in ("max_io_full_avg60", "max_cpu_some_avg60", "min_swap_free_mib"):
+            for value in (True, -1, float("nan")):
+                with self.assertRaises(ValueError):
+                    queue.policy({"jobs": {BACKUP: {key: value}}})
+
+    def test_pressure_policy_bounds_and_unavailable_load(self):
+        for key in ("max_cpu_some_avg60", "max_io_full_avg60"):
+            for value in (False, 0, float("inf"), 101):
+                with self.assertRaises(ValueError):
+                    queue.policy({"adaptive_parallel": {"min": 1, "max_memory_full_avg60": 4, key: value}})
+        for value in (-1, True, 31536001):
+            with self.assertRaises(ValueError):
+                queue.policy({"jobs": {BACKUP: {"freshness_seconds": value}}})
+        self.config = queue.policy({"jobs": {BACKUP: {"max_load_per_cpu": 1.5}}})
+        self.request(BACKUP)
+        samples = {**self.host.resources([]), "cpu_count": 4}
+        self.host.resources = lambda jobs: samples
+        for load in (None, float("nan"), -1, 7):
+            samples["load1"] = load
+            self.assertEqual(self.tick(100)[BACKUP]["reason"], "CPU load")
+        samples["load1"] = 6
+        self.assertEqual(self.tick(101)[BACKUP]["state"], "starting")
 
     def test_waits_with_reasons_and_starts_when_host_recovers(self):
         self.request(BACKUP)
