@@ -59,6 +59,50 @@ Use new snapshots before initialising a run. A preview reserves no capacity.
   exclude queueing outside the plan, setup and recovery time. Incomplete
   plans have no whole-run estimates. Confirm savings with measured runs.
 
+### Example: time vs. cost
+
+Suppose one test (`test.suite`, 360 seconds at reference speed 1, 1024 MiB)
+can run on either of two single-slot runners with equal memory budgets
+(4096 MiB available, default 512 MiB reserve):
+
+| Objective | Selected runner | `estimated_seconds` | `estimated_cost` |
+| --- | --- | ---: | ---: |
+| `time` | `fast` (`speed: 2`, `cost_per_hour: 10`) | 180.0 | 0.5 |
+| `cost` | `cheap` (`speed: 1`, `cost_per_hour: 1`) | 360.0 | 0.1 |
+
+`cost_per_hour` is a currency-agnostic rate per active runner hour, and
+`estimated_cost` is reported in the same unit (`180 / 3600 * 10 = 0.5`,
+`360 / 3600 * 1 = 0.1`). Leaving `cost_per_hour` unset (`None`) means the
+rate is unknown rather than free: under `"objective": "cost"` the runner is
+held with `"unknown rate"`, and under `"objective": "time"` choosing it makes
+`estimated_cost` unknown (`None`). Set `cost_per_hour` to `0` explicitly for
+free capacity.
+
+Reproduce both results offline with a fixed `now`:
+
+```python
+from jobmarshal.ci_plan import plan
+
+now = 10000
+tasks = [{"id": "test.suite", "seconds": 360, "memory_mib": 1024}]
+runners = [
+    {"id": "fast", "checked_at": now, "available_mib": 4096, "slots": 1, "speed": 2, "cost_per_hour": 10},
+    {"id": "cheap", "checked_at": now, "available_mib": 4096, "slots": 1, "speed": 1, "cost_per_hour": 1},
+]
+
+for objective in ("time", "cost"):
+    result = plan({"tasks": tasks, "runners": runners, "objective": objective}, now=now)
+    picked = result["assignments"][0]
+    print(objective, picked["runner"], result["estimated_seconds"], result["estimated_cost"])
+```
+
+Output:
+
+```text
+time fast 180.0 0.5
+cost cheap 360.0 0.1
+```
+
 ## Admission and recovery
 
 IDs and labels start with an ASCII letter or digit and use at most 128
