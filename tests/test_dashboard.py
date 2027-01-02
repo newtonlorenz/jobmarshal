@@ -81,7 +81,8 @@ class DashboardHTTP(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/overview")[0], 403)
         self.assertEqual(self.call("GET", f"/session/{self.operator.session}")[0], 303)
         self.assertEqual(self.call("GET", "/", self.valid_headers())[0], 200)
-        self.assertEqual(self.call("GET", "/app.js", self.valid_headers())[0], 200)
+        for path in ("/app.js", "/triage.js"):
+            self.assertEqual(self.call("GET", path, self.valid_headers())[0], 200)
         self.assertEqual(self.call("GET", "/", {"Host": "untrusted.test"})[0], 403)
 
     def test_manual_actions_require_local_origin_token_and_manage_mode(self):

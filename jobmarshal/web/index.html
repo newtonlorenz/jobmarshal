@@ -3,24 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light dark">
   <title>JobMarshal · Overview</title>
-  <link rel="stylesheet" href="/style.css">
-  <script defer src="/app.js"></script>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./triage.js"></script>
+  <script defer src="./app.js"></script>
 </head>
 <body>
+  <a id="skip" class="skip" href="#heading">Skip to content</a>
   <header>
-    <div class="wrap masthead">
-      <a class="brand" href="#overview" aria-label="JobMarshal overview">
-        <svg width="30" height="28" viewBox="0 0 30 28" aria-hidden="true">
-          <path d="M1 5h8m6 0h14M1 14h18m6 0h4M1 23h3m6 0h19" fill="none" stroke="currentColor" stroke-width="2"/>
-          <path d="M9 1h6v8H9zM19 10h6v8h-6zM4 19h6v8H4z" fill="currentColor"/>
-        </svg>JobMarshal
-      </a>
-      <span id="access"></span>
-      <button id="refresh" type="button">Refresh</button>
-    </div>
-    <nav class="wrap" aria-label="Workspace">
+    <a class="brand" href="#overview" aria-label="JobMarshal overview">
+      <svg width="30" height="28" viewBox="0 0 30 28" aria-hidden="true">
+        <path d="M1 5h8m6 0h14M1 14h18m6 0h4M1 23h3m6 0h19" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M9 1h6v8H9zM19 10h6v8h-6zM4 19h6v8H4z" fill="currentColor"/>
+      </svg>JobMarshal
+    </a>
+    <nav aria-label="Workspace">
       <a href="#overview">Overview</a>
       <a href="#jobs">Jobs</a>
       <a href="#timeline">Timeline</a>
@@ -28,26 +26,61 @@
       <a href="#intelligence">Intelligence</a>
       <a href="#agents">Agents</a>
     </nav>
+    <div class="utilities">
+      <button type="button" id="guide" aria-label="Quick guide" aria-haspopup="dialog">Quick guide</button>
+      <button type="button" id="theme">Dark mode</button>
+      <span id="access"></span>
+    </div>
   </header>
-  <main class="wrap">
+  <main>
     <div class="title">
-      <h1 id="heading">Overview</h1>
-      <span id="freshness" role="status">Connecting to hosts…</span>
-      <select id="host" aria-label="Host"><option value="">All hosts</option></select>
+      <div>
+        <h1 id="heading" tabindex="-1">Overview</h1>
+        <span id="freshness" role="status">Connecting to hosts…</span>
+      </div>
+      <div class="tools">
+        <button id="find" type="button" aria-label="Find a job" aria-keyshortcuts="/">
+          <span>Find a job</span><kbd>/</kbd>
+        </button>
+        <select id="host" aria-label="Host"><option value="">All hosts</option></select>
+        <button id="refresh" type="button" aria-label="Refresh" title="Refresh"></button>
+      </div>
     </div>
     <div id="host-errors" role="alert"></div>
     <div class="filters" hidden id="filters">
-      <input id="query" type="search" aria-label="Search jobs" placeholder="Search jobs, hosts and descriptions">
+      <input id="query" type="search" aria-label="Search jobs" placeholder="Search jobs, hosts and reasons">
       <select id="filter" aria-label="Filter jobs">
         <option value="">All jobs</option><option value="managed">Managed</option>
-        <option value="shadow">Shadow</option><option value="running">Running</option>
-        <option value="waiting">Waiting</option><option value="attention">Needs attention</option>
+        <option value="observed">Observed</option><option value="shadow">Shadow</option>
+        <option value="running">Running</option><option value="waiting">Waiting</option>
+        <option value="attention">Needs attention</option><option value="infrastructure">Infrastructure failures</option>
+        <option value="historical">Historical</option><option value="recovered">Recovered</option>
         <option value="scheduled">Scheduled</option><option value="idle">Idle</option>
+      </select>
+      <select id="order" aria-label="Sort jobs">
+        <option value="priority">Priority first</option><option value="name">Name A–Z</option>
+        <option value="next">Next trigger</option><option value="wait">Longest wait</option>
       </select>
     </div>
     <div id="content"></div>
     <noscript>Enable JavaScript to view live jobs and use queue controls.</noscript>
   </main>
+  <dialog id="help" aria-labelledby="guide-title">
+    <div class="panel-top">
+      <h2 id="guide-title">Quick guide</h2>
+      <form method="dialog"><button>Close</button></form>
+    </div>
+    <h3>Where should I start?</h3>
+    <p>Check the host count and last refresh. Missing or stale hosts can leave gaps. Open a job under Needs attention to see the last outcome, what controls it and what to check next.</p>
+    <h3>Who starts a job?</h3>
+    <p>JobMarshal decides when managed jobs can start. Systemd runs them. Observed services run independently. A shadow policy shows what JobMarshal would do. Running services includes background services on each host.</p>
+    <h3>What counts as a success?</h3>
+    <p>Verified means the configured output check passed. A successful exit alone only tells you the process finished normally. Check Agents for separate application checks and Intelligence for previous failures.</p>
+    <h3>Where did the other failures go?</h3>
+    <p>Infrastructure lists failed host services without timers. Historical lists one-off services that failed over 24 hours ago. Recovered means a later run succeeded after a recent failure. Each group opens its own job list.</p>
+    <h3>Find a job</h3>
+    <p>Press <kbd>/</kbd> to search across hosts, names and reasons. Combine words, then press <kbd>Enter</kbd> to open the first match. Press <kbd>Esc</kbd> to close the details.</p>
+  </dialog>
   <dialog id="inspector" aria-labelledby="job-name">
     <div class="panel-top">
       <h2 id="job-name"></h2>

@@ -18,7 +18,7 @@ from .remote import HOST_ALIAS, ssh
 
 ACTIONS = {"request", "pause", "resume", "resolve"}
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/style.css": ("style.css", "text/css")}
+          "/triage.js": ("triage.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
 CONTENT_POLICY = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
 
 

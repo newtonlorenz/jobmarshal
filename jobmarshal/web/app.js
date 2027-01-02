@@ -5,12 +5,13 @@ const tabs = [...document.querySelectorAll("nav a")];
 const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" });
 const calendar = new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const labels = {
+  managed: "Managed jobs", infrastructure: "Infrastructure", recovered: "Recovered", historical: "Historical",
   idle: "Idle", running: "Running", starting: "Starting", failed: "Failed",
   scheduled: "Scheduled", queued: "Queued", retry_wait: "Retry pending", deferred: "Deferred",
   paused: "Paused", uncertain: "Check required", succeeded: "Succeeded", attention: "Needs attention",
   waiting: "Waiting", hold: "Hold", eligible: "Eligible", busy: "Busy",
 };
-const priority = { attention: 0, running: 1, waiting: 2, scheduled: 3, idle: 4 };
+const priority = { attention: 0, infrastructure: 1, waiting: 2, running: 3, recovered: 4, scheduled: 5, idle: 6, historical: 7 };
 let data = { hosts: [], ci: null, can_manage: false };
 let selected, refreshTask, actionPending, refreshedAt;
 let failed = false;
@@ -77,24 +78,15 @@ function facts(entries) {
   return list;
 }
 
-function classification(row) {
-  const job = row.queue;
-  if (job.state === "uncertain") return ["uncertain", "attention"];
-  if (row.state === "running") return [job.state === "starting" ? "starting" : "running", "running"];
-  if (job.state === "failed") return ["failed", "attention"];
-  if (job.state === "deferred") return ["deferred", "attention"];
-  if (job.paused) return ["paused", "waiting"];
-  if (["queued", "retry_wait"].includes(job.state)) return [job.state, "waiting"];
-  if (row.state === "failed") return ["failed", "attention"];
-  return [job.state === "succeeded" ? "succeeded" : row.state, row.state];
-}
-
 function listJobs(hosts) {
   return hosts.flatMap(host => host.jobs.map(job => {
-    const [stateName, category] = classification(job);
     const triggers = job.timers.map(timer => timerMs(timer.next)).filter(Boolean);
-    return { ...job, stateName, category, host: host.name, key: host.name + "/" + job.unit,
-      samples: host.shadow_summary?.[job.unit], next: triggers.length ? Math.min(...triggers) : null };
+    const queue = JobTriage.currentQueue(job);
+    const requested = queue.requested_at;
+    const wait = ["queued", "retry_wait"].includes(job.queue.state) && Number.isFinite(requested)
+      ? Math.max(0, host.checked_at - requested) : null;
+    return { ...job, queue, ...JobTriage.classify(job, host), host: host.name, key: host.name + "/" + job.unit,
+      samples: host.shadow_summary?.[job.unit], next: triggers.length ? Math.min(...triggers) : null, wait };
   })).sort((a, b) => priority[a.category] - priority[b.category]
     || (a.next || Infinity) - (b.next || Infinity) || a.unit.localeCompare(b.unit));
 }
@@ -137,38 +129,70 @@ function appendRows(parent, items, key, label, draw) {
 function showJobs(filter) {
   $("query").value = "";
   $("filter").value = filter;
+  $("order").value = "priority";
   limits.delete("jobs");
-  location.hash = "jobs";
+  if (location.hash === "#jobs") render();
+  else location.hash = "jobs";
 }
 
-function summary(jobs, available) {
-  return group("summary", ...["running", "waiting", "attention", "scheduled"].map(key => {
-    const count = jobs.filter(j => j.category === key).length;
-    const cell = button("", () => showJobs(key));
-    cell.append(state(labels[key], key), el("strong", available ? count : "—"));
-    cell.disabled = !available;
+function matches(job, filter) {
+  if (filter === "managed") return job.managed;
+  if (filter === "observed") return !job.managed;
+  if (filter === "shadow") return !job.managed && job.shadow;
+  if (filter === "scheduled") return job.state === "scheduled";
+  return !filter || job.category === filter;
+}
+
+function summary(jobs) {
+  return group("summary", ...["managed", "running", "waiting", "attention"].map(key => {
+    const count = jobs.filter(j => matches(j, key)).length;
+    const cell = button("", () => showJobs(key), count ? key : "");
+    cell.append(icon(key), group("metric", el("span", key === "running" ? "Running services" : labels[key]), el("strong", count)), icon("arrow"));
     return cell;
   }));
 }
 
+function owner(job) {
+  return job.managed ? "Managed" : job.shadow ? "Observed · Shadow policy" : "Observed";
+}
+
 function jobRow(job, full = false) {
-  const caption = [job.host, job.managed ? "Managed" : job.shadow ? "Shadow" : null,
-    full ? job.description : job.queue.reason || job.description].filter(Boolean).join(" · ");
-  const line = row(jobButton(job), caption, state(labels[job.stateName], job.category),
+  const caption = [job.host, owner(job), job.reason || job.queue.reason || (full && job.description)].filter(Boolean);
+  const verified = job.stateName === "succeeded" && job.queue.last_run?.verification === "verified";
+  const line = row(jobButton(job), caption.join(" · "), verified ? state("Verified", "running") : state(labels[job.stateName], job.category),
     full && (job.next ? group("next", muted("Next"), stamp(job.next, true)) : muted("")));
+  if (job.wait != null) line.children[1].append(muted(duration(job.wait)));
   if (full) line.classList.add("inventory");
   return line;
 }
 
 function inventory(jobs) {
-  const query = $("query").value.trim().toLowerCase();
+  const words = $("query").value.trim().toLowerCase().split(/\s+/);
   const filter = $("filter").value;
   const visible = jobs.filter(job => {
-    const match = !filter || (filter === "managed" && job.managed) ||
-      (filter === "shadow" && !job.managed && job.shadow) || job.category === filter;
-    return match && [job.unit, job.description, job.host].some(value => value?.toLowerCase().includes(query));
+    if (!matches(job, filter)) return false;
+    const text = [job.unit, job.description, job.host, owner(job), job.reason, job.queue.reason,
+      labels[job.stateName], job.queue.last_run?.verification].join(" ").toLowerCase();
+    return words.every(word => ["verified", "unverified"].includes(word)
+      ? job.managed && job.queue.last_run?.verification === word &&
+        (word !== "verified" || job.stateName === "succeeded" || job.stateName === "recovered")
+      : text.includes(word));
   });
+  const sort = $("order").value;
+  if (sort === "name") visible.sort((a, b) => a.unit.localeCompare(b.unit));
+  if (sort === "next") visible.sort((a, b) => (a.next ?? Infinity) - (b.next ?? Infinity));
+  if (sort === "wait") visible.sort((a, b) => (b.wait ?? -1) - (a.wait ?? -1));
   const result = panel(`${visible.length} of ${jobs.length} jobs`);
+  if (filter || $("query").value) result.firstChild.append(button("Clear filters", () => showJobs(""), "plain"));
+  const help = {
+    managed: "JobMarshal decides when these jobs can start. Systemd runs them.",
+    observed: "Systemd runs these services independently. JobMarshal only observes them.",
+    shadow: "JobMarshal simulates scheduling decisions without taking control.",
+    historical: "Temporary services that failed over 24 hours ago and have no timer.",
+    infrastructure: "Failed host services with no timer. Check their impact separately.",
+    recovered: "A successful run followed a failure in the last 24 hours. Open a job to check its evidence.",
+  };
+  if (help[filter]) result.append(muted(help[filter]));
   if (!visible.length) result.append(empty("No jobs match this view."));
   appendRows(result, visible, "jobs", "jobs", job => jobRow(job, true));
   return result;
@@ -212,48 +236,105 @@ function svg(tag, attributes) {
   return node;
 }
 
-function histogram(schedule) {
+function histogram(schedule, start) {
   const chart = group("histogram");
-  const start = Date.now();
-  const counts = Array(6).fill(0);
-  for (const { at } of schedule) {
-    const index = Math.floor((at - start) / 600000);
-    if (index >= 0 && index < counts.length) counts[index]++;
+  const counts = Array.from({ length: 6 }, () => ({ managed: 0, observed: 0 }));
+  for (const { at, job } of schedule) {
+    const bucket = counts[Math.floor((at - start) / 600000)];
+    if (bucket) bucket[job.managed ? "managed" : "observed"]++;
   }
-  const max = Math.max(1, ...counts);
-  counts.forEach((count, i) => {
-    const graphic = svg("svg", { viewBox: "0 0 36 42", "aria-hidden": true, preserveAspectRatio: "none" });
-    const h = Math.max(1, count * 42 / max);
-    graphic.append(svg("rect", { width: 36, height: h, y: 42 - h, class: count ? "bar" : "tick" }));
-    const column = group("column", el("strong", count), graphic, muted(clock.format(start + i * 600000)));
-    column.title = `${count} next triggers in ten minutes`;
+  const max = Math.max(1, ...counts.map(c => c.managed + c.observed));
+  counts.forEach(({ managed, observed }, i) => {
+    const graphic = svg("svg", { viewBox: "0 0 36 60", "aria-hidden": true, preserveAspectRatio: "none" });
+    const h = 60 * managed / max;
+    const other = 60 * observed / max;
+    graphic.append(svg("rect", { width: 36, height: 60, class: "track" }),
+      svg("rect", { width: 36, height: h, y: 60 - h, class: "bar" }),
+      svg("rect", { width: 36, height: other, y: 60 - h - other, class: "observed" }));
+    const time = clock.format(start + i * 600000);
+    const column = group("column", el("strong", managed + observed), graphic, muted(time));
+    column.title = `${time} · ${managed} managed, ${observed} observed`;
     chart.append(column);
   });
   return chart;
 }
 
+function linkTo(page, text) {
+  const link = el("a", text, "plain");
+  link.href = "#" + page;
+  link.append(icon("arrow"));
+  return link;
+}
+
+function triage(jobs, hosts) {
+  const attention = jobs.filter(j => j.category === "attention");
+  const box = panel("Needs attention");
+  const managed = attention.filter(j => j.managed).length;
+  box.firstChild.append(muted(`${managed} managed · ${attention.length - managed} observed`));
+  if (!attention.length) box.append(empty("No active job failures in these reports."));
+  for (const job of attention.slice(0, 4)) {
+    const exit = JobTriage.utcSeconds(job.systemd.ExecMainExitTimestamp);
+    const when = group("when", muted(job.host + " · " + owner(job)), Number.isFinite(exit) && stamp(exit * 1000));
+    const message = job.state === "failed" && job.queue.state !== "failed" ? job.reason : job.queue.reason || job.reason;
+    const item = group("incident", icon("attention"), group("identity",
+      jobButton(job), when, el("p", message)), state(labels[job.stateName], "attention"));
+    box.append(item);
+  }
+  if (attention.length > 4) box.append(button(`View all ${attention.length}`, () => showJobs("attention"), "plain"));
+  const issues = hosts.reduce((n, h) => n + (h.advice?.issues?.length || 0), 0);
+  if (issues) box.append(linkTo("agents", `Review ${issues} agent finding${issues === 1 ? "" : "s"}`));
+  const groups = group("signals");
+  for (const key of ["infrastructure", "recovered", "historical"]) {
+    const count = jobs.filter(job => job.category === key).length;
+    const node = button("", () => showJobs(key), key);
+    node.append(icon(key), el("span", labels[key]), el("strong", count));
+    groups.append(node);
+  }
+  box.append(groups);
+  return box;
+}
+
+function hostSummary(hosts) {
+  const list = panel("Hosts");
+  list.firstChild.append(linkTo("infrastructure", "Resources"));
+  for (const host of hosts) {
+    const r = host.resources;
+    const managed = host.jobs.filter(job => job.managed);
+    const busy = managed.filter(job => job.state === "running").length;
+    const name = button(host.name, () => {
+      $("host").value = host.name;
+      $("host").dispatchEvent(new Event("change"));
+      location.hash = "infrastructure";
+    }, "job-button");
+    const amount = group("capacity", muted(`${memory(r.available_mib)} available`));
+    if (Number.isFinite(r.available_mib) && r.total_mib > 0) {
+      const meter = el("meter");
+      meter.max = r.total_mib;
+      meter.value = r.total_mib - r.available_mib;
+      meter.setAttribute("aria-label", "Memory in use (MiB)");
+      amount.append(meter);
+    }
+    list.append(group("machine", group("identity", name, muted(`${busy} of ${managed.length} managed jobs running`)), amount));
+  }
+  return list;
+}
+
 function overview(jobs, hosts) {
   const managed = jobs.filter(job => job.managed);
-  const attention = jobs.filter(job => job.category === "attention");
-  const schedule = scheduled(jobs);
-  const next = panel("Next hour", histogram(schedule), muted("Next known triggers in ten-minute intervals"));
-  const hour = schedule.filter(item => item.at < Date.now() + 3600000);
+  const start = Date.now();
+  const hour = scheduled(jobs).filter(item => item.at < start + 3600000);
+  const next = panel("Next hour", muted("Next known triggers · 10-minute intervals"), histogram(hour, start),
+    group("legend", state("Managed", "running"), state("Observed", "observed")));
+  next.firstChild.append(linkTo("timeline", "Timeline"));
   for (const item of hour.slice(0, 5)) next.append(row(jobButton(item.job), item.job.host, stamp(item.at, true)));
   if (!hour.length) next.append(empty("No known triggers in the next hour."));
-  const link = el("a", "View timeline →", "more");
-  link.href = "#timeline";
-  next.append(link);
-  function shortlist(title, filter, items, message) {
-    return panel(title, ...items.slice(0, 5).map(j => jobRow(j)), !items.length && empty(message),
-      items.length > 5 && button(`View all ${items.length} jobs`, () => showJobs(filter), "more"));
-  }
-  return group("stack", summary(jobs, hosts.length),
-    group("split", group("stack",
-      shortlist("Needs attention", "attention", attention, "No jobs flagged for attention."),
-      shortlist("Managed jobs", "managed", managed, "No managed jobs reported."),
-      panel("Hosts", ...hosts.map(h => row(el("strong", h.name),
-        `${memory(h.resources.available_mib)} available · ${h.jobs.length} jobs`, stamp(h.checked_at * 1000, true))))),
-    next), runs());
+  const list = panel("Managed jobs");
+  list.firstChild.append(button(`View all ${managed.length} →`, () => showJobs("managed"), "plain"));
+  if (!managed.length) list.append(empty("No managed jobs reported."));
+  for (const job of managed.slice(0, 6)) list.append(jobRow(job, true));
+  return group("stack", summary(jobs),
+    group("split", group("stack", triage(jobs, hosts), list),
+      group("stack", hostSummary(hosts), next)), runs());
 }
 
 function timeline(jobs) {
@@ -312,7 +393,12 @@ function infrastructure(hosts) {
     const pressure = r.memory_full_avg60;
     const managed = host.jobs.filter(job => job.managed);
     const busy = managed.filter(job => job.state === "running").length;
+    const failures = host.jobs.filter(job => JobTriage.classify(job, host).category === "infrastructure").length;
     return panel(host.name, group("checked", muted("Host checked"), stamp(host.checked_at * 1000)),
+      failures && button(`Review host failures (${failures})`, () => {
+        $("host").value = host.name;
+        showJobs("infrastructure");
+      }, "plain"),
       facts([
         ["Managed runs", `${busy} running · ${managed.length} managed`],
         ["Parallel limit", host.max_parallel],
@@ -386,9 +472,10 @@ function intelligence(hosts, jobs) {
       const job = byKey.get(host.name + "/" + incident.unit);
       const note = group("when", muted(host.name), muted(readable(incident.result)), stamp(incident.last_at * 1000));
       const title = job ? jobButton(job) : el("strong", incident.unit);
-      const extra = incident.later_activation && muted("Later activation recorded");
+      const extra = job?.category === "recovered" ? muted(job.reason) :
+        incident.later_activation && muted("Later activation recorded");
       return group("row", group("identity", title, note, extra, incident.guidance && muted(incident.guidance)),
-        state(`× ${incident.count}`, "attention"));
+        state(`× ${incident.count}`, job?.category === "recovered" ? "recovered" : "attention"));
     });
   }
   const improvements = panel("Improvements", muted("Based on finished runs on each host. Nothing changes until someone acts."));
@@ -504,19 +591,32 @@ function detail(job) {
     job.shadow ? "Systemd · shadow policy" : "Systemd";
   const summary = facts([
     ["Host", job.host], ["State", state(labels[job.stateName], job.category)], ["Control", mode],
-    ["Queue", q.reason], ["Retry at", q.retry_at && stamp(q.retry_at * 1000)],
+    ["Queue", job.state === "failed" && q.state === "succeeded" ? null : q.reason],
+    ["Retry at", q.retry_at && stamp(q.retry_at * 1000)],
     ["Last exit", job.systemd.ExecMainExitTimestamp],
     ["Systemd result", job.systemd.ExecMainExitTimestamp || job.systemd.Result !== "success" ? job.systemd.Result : null],
-    ["Queue wait", run && duration(run.wait_seconds)], ["Run time", run && duration(run.duration_seconds)],
-    ["Last attempt", run?.attempt], ["Last exit code", run?.exit_status],
-    ["Outcome", readable(run?.classification)], ["Verification", readable(run?.verification)],
-    ["Peak memory", run?.peak_mib && memory(run.peak_mib)], ["Last batch", run?.batch_size],
+    ["Service status", job.systemd.ExecMainExitTimestamp || job.state === "failed" ? JobTriage.serviceExit(job.systemd) : null],
     ["Next batch", p?.batch && q.batch_size], ["Consecutive failures", q.consecutive_failures],
     ["Cooldown ends", q.cooldown_until > Date.now() / 1000 ? stamp(q.cooldown_until * 1000) : null],
   ]);
-  pane.replaceChildren(el("p", job.description || "", "secondary"), summary);
+  pane.replaceChildren(el("p", job.description || "", "secondary"));
+  if (job.reason) pane.append(el("p", job.reason, "guidance " + job.category));
+  if (job.state === "failed") {
+    const control = job.managed ? "" : "Systemd runs this service independently. ";
+    pane.append(el("p", control + "Check the last 50 log entries on " + job.host + "."));
+    if (/^[A-Za-z0-9@_.:-]+$/.test(job.unit)) pane.append(el("code", "journalctl -u " + job.unit + " -n 50"));
+  }
+  if (job.shadow && !job.managed) pane.append(el("p", "Shadow mode previews scheduling decisions without changing the timer.", "secondary"));
+  pane.append(summary);
   const actions = controls(job);
   if (actions) pane.append(actions);
+  if (run) pane.append(el("h3", "Last managed attempt"), facts([
+    ["Finished", run.finished_at && stamp(run.finished_at * 1000)],
+    ["Queue wait", duration(run.wait_seconds)], ["Run time", duration(run.duration_seconds)],
+    ["Attempt", run.attempt], ["Exit status", run.exit_status],
+    ["Outcome", readable(run.classification)], ["Verification", readable(run.verification)],
+    ["Peak memory", run.peak_mib && memory(run.peak_mib)], ["Last batch", run.batch_size],
+  ]));
   for (const timer of job.timers) {
     const cadence = timer.cadence.map(spec => spec.kind === "OnCalendar" ? spec.value :
       `${spec.value} ${({
@@ -609,6 +709,7 @@ function render() {
   document.title = `JobMarshal · ${tab.textContent}`;
   $("access").textContent = refreshedAt ? (data.can_manage ? "Manage mode" : "Read only") : "";
   $("filters").hidden = view !== "jobs";
+  $("find").hidden = view === "jobs";
   const hosts = data.hosts.filter(h => !$("host").value || h.name === $("host").value);
   $("host-errors").replaceChildren(...hosts.filter(h => h.error || staleHost(h)).map(h =>
     el("p", `${h.name} · ${h.error || "Stale host report. Check the host clock and connection."}`, "notice")));
@@ -640,7 +741,9 @@ function refresh() {
 async function loadOverview() {
   $("refresh").disabled = true;
   try {
-    const response = await fetch("/api/overview", { signal: AbortSignal.timeout(45000) });
+    const { overview, signIn } = document.documentElement.dataset;
+    const response = await fetch(overview || "/api/overview", { signal: AbortSignal.timeout(45000) });
+    if (response.status === 401 && signIn) location.replace(signIn);
     if (!response.ok) throw new Error("Cannot read the dashboard");
     data = await response.json();
     const previous = $("host").value;
@@ -693,7 +796,76 @@ async function act(action, job) {
   }
 }
 
-for (const name of ["query", "host", "filter"]) {
+const paths = {
+  overview: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  jobs: "M8 5h13M8 12h13M8 19h13M3 5h.3M3 12h.3M3 19h.3",
+  timeline: "M3 4v16h18 M6 7h7m-3 5h10M6 17h4",
+  infrastructure: "M3 3h18v7H3zM3 14h18v7H3zM7 6.5h1M7 17.5h1",
+  intelligence: "M2 12h5l4-9 4 18 3-9h4",
+  agents: "M12 3v4M4 7h16v13H4zM2 12v4m20-4v4M9 12v2m6-2v2",
+  managed: "M12 2 3 6v6q0 6 9 10 9-4 9-10V6zM8 12l3 3 5-6",
+  running: "M5 3v18l15-9z", waiting: "M12 3a9 9 0 1 0 .01 0M12 7v5l4 2",
+  attention: "M12 3 1.8 21h20.4z M12 9v5m0 3v.2",
+  arrow: "M4 12h16M14 6l6 6-6 6",
+  help: "M12 3a9 9 0 1 0 .01 0M9 10a3 3 0 1 1 4 2.8q-1 .4-1 1.7m0 2.5v.1",
+  historical: "M3 5v5h5M3 10a9 9 0 1 1 2 8M12 7v5l3 2",
+  recovered: "M12 3a9 9 0 1 0 .01 0M8 12l3 3 5-6",
+  refresh: "M3 11a9 9 0 0 1 16-5l2 3m0-6v6h-6M21 13a9 9 0 0 1-16 5l-2-3m0 6v-6h6",
+  find: "M10 3a7 7 0 1 0 .01 0M15 15l6 6",
+  dark: "M20 15A9 9 0 0 1 9 4 9 9 0 1 0 20 15Z",
+  light: "M12 7a5 5 0 1 0 .01 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4",
+};
+
+function icon(name) {
+  const node = svg("svg", { viewBox: "0 0 24 24", "aria-hidden": true, class: "icon" });
+  node.append(svg("path", { d: paths[name] }));
+  return node;
+}
+
+for (const tab of tabs) tab.prepend(icon(tab.hash.slice(1)));
+for (const name of ["refresh", "find", "guide"]) $(name).prepend(icon(name === "guide" ? "help" : name));
+function theme(dark) {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const next = dark ? "light" : "dark";
+  $("theme").replaceChildren(icon(next), dark ? "Light mode" : "Dark mode");
+}
+
+let dark = matchMedia("(prefers-color-scheme: dark)").matches;
+try {
+  const saved = localStorage.getItem("jobmarshal.theme");
+  if (saved) dark = saved === "dark";
+} catch { /* Storage is optional. */ }
+theme(dark);
+$("theme").addEventListener("click", () => {
+  theme(document.documentElement.dataset.theme !== "dark");
+  try { localStorage.setItem("jobmarshal.theme", document.documentElement.dataset.theme); } catch { /* Session only. */ }
+});
+
+function findJob() {
+  if (location.hash !== "#jobs") showJobs("");
+  $("filters").hidden = false;
+  $("query").focus();
+  $("query").select();
+}
+$("find").addEventListener("click", findJob);
+document.addEventListener("keydown", event => {
+  if (document.querySelector("dialog[open]") || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+  if (event.key === "/" && !event.target.closest("input, select, textarea, [contenteditable]")) {
+    event.preventDefault();
+    findJob();
+  }
+  if (event.key === "Enter" && event.target === $("query")) {
+    event.preventDefault();
+    $("content").querySelector(".job-button")?.click();
+  }
+});
+$("guide").addEventListener("click", () => $("help").showModal());
+$("skip").addEventListener("click", event => {
+  event.preventDefault();
+  $("heading").focus();
+});
+
+for (const name of ["query", "host", "filter", "order"]) {
   $(name).addEventListener(name === "query" ? "input" : "change", () => { limits.clear(); render(); });
 }
 $("refresh").addEventListener("click", refresh);
