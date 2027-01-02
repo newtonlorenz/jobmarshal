@@ -260,7 +260,9 @@ class History(unittest.TestCase):
                                   "first_wait_seconds": 400, "coalesced": 12}
             for day in range(1, 15)
         }
-        self.row["daily"]["2027-01-15"] = {"requests": 42}
+        self.row["daily"]["2027-01-15"] = {"requests": 42, "queue_deadline_misses": 9}
+        self.row["daily"]["2027-01-14"]["queue_deadline_misses"] = 2
+        self.row["daily"]["2027-01-08"]["queue_deadline_misses"] = 1
         self.row["daily"]["2026-12-31"] = {"requests": 123}
         self.row["daily"]["2027-01-01"] = {"requests": 100, "succeeded": 100}
         report = self.observe()
@@ -274,6 +276,8 @@ class History(unittest.TestCase):
         self.assertEqual(current["success_fraction"], 0.9)
         self.assertEqual(current["outstanding"], 7)
         self.assertEqual((current["attempts"], current["coalesced"], current["first_wait_seconds"]), (770, 84, 2800))
+        self.assertEqual(current["queue_deadline_misses"], 3)
+        self.assertEqual(daily["previous_7_days"]["queue_deadline_misses"], 0)
         self.assertEqual(daily["previous_7_days"]["succeeded"], 640)
         self.assertEqual(self.observe(86399)["daily_windows"], daily)
         self.assertEqual(self.observe(86400)["daily_windows"]["last_7_days"]["requests"], 642)

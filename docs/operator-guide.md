@@ -347,7 +347,8 @@ For frequent jobs, use `history[unit].daily_windows` to compare the last
 seven **completed UTC dates** with the preceding seven, independently of
 the 32-event limit. Each window includes requests, verified and exit-only
 successes, first-attempt successes, coalesced submissions and cumulative time
-to first start. A missing date marks coverage partial, including for infrequent
+to first start. `queue_deadline_misses` counts recorded misses even when the job
+later succeeds. A missing date marks coverage partial, including for infrequent
 jobs. A populated date alone cannot establish that every scheduled trigger
 arrived. Compare the same service and schedule across both windows.
 

@@ -94,7 +94,7 @@ def daily_windows(days, now):
     today = datetime.fromtimestamp(now, timezone.utc).date()
     result = {}
     fields = ("requests", "succeeded", "verified", "exit_only", "failed", "uncertain", "deferred",
-              "first_attempt_successes", "attempts", "coalesced", "first_wait_seconds")
+              "first_attempt_successes", "attempts", "coalesced", "first_wait_seconds", "queue_deadline_misses")
     for offset, label in enumerate(("last_7_days", "previous_7_days")):
         end = today - timedelta(weeks=offset)
         start = end - timedelta(weeks=1)
