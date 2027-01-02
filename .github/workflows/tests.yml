@@ -24,6 +24,7 @@ jobs:
           modules=(tests/test*.py)
           printf '%s\0' "${modules[@]#tests/}" |
             xargs -0 -n1 -P "$WORKERS" python3 -m unittest discover -s tests -v -p
+      - run: node --test tests/triage.test.mjs
       - run: tests/npm_smoke.sh
       - run: |
           ./build.sh /tmp/jobmarshal.pyz

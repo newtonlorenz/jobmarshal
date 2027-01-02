@@ -21,6 +21,6 @@ python3 - "$work/installed.pyz" <<'PY'
 from importlib.resources import files
 import sys
 sys.path.insert(0, sys.argv[1])
-for name in ("index.html", "app.js", "style.css"):
+for name in ("index.html", "triage.js", "app.js", "style.css"):
     assert files("jobmarshal").joinpath("web").joinpath(name).read_bytes()
 PY

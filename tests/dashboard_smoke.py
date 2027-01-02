@@ -16,7 +16,7 @@ def snapshot():
     now = int(time.time())
     queues = {"state": "succeeded", "reason": "receipt verified",
               "last_run": {"wait_seconds": 19, "duration_seconds": 373, "attempt": 1,
-                           "finished_at": now - 41, "verification": "verified", "exit_status": 0},
+                           "started_at": now - 414, "finished_at": now - 41, "verification": "verified", "exit_status": 0},
               "daily": {"2026-03-05": {"requests": 4, "succeeded": 3, "verified": 2}},
               "events": [{"state": "running", "coalesced": True, "at": now - 60, "sequence": 3},
                          {"state": "succeeded", "at": now - 41, "sequence": 4}]}
@@ -85,7 +85,7 @@ def exercise(chrome, width):
             row = report["hosts"][0]["jobs"][0]["queue"]
             row["paused"] = payload["action"] == "pause"
             route.fulfill(json=row)
-        elif path in ("", "style.css", "app.js"):
+        elif path in ("", "style.css", "triage.js", "app.js"):
             route.fulfill(path=WEB / (path or "index.html"), headers={"Content-Security-Policy": "default-src 'self'"})
         else:
             route.abort()
@@ -113,6 +113,21 @@ def exercise(chrome, width):
             page.locator(".row").filter(has_text="memory mib 700").filter(has_text="Trial active").wait_for()
         if path := os.environ.get("DASHBOARD_SHOTS"):
             page.screenshot(path=f"{path}/{width}-{tab}.png")
+    page.locator('nav a[href="#overview"]').click()
+    page.locator("#guide").click()
+    page.locator("#help[open]").wait_for()
+    page.keyboard.press("Escape")
+    previous_theme = page.locator("html").get_attribute("data-theme")
+    page.locator("#theme").click()
+    assert page.locator("html").get_attribute("data-theme") != previous_theme
+    page.keyboard.press("/")
+    page.locator('#query:focus').wait_for()
+    page.keyboard.type("worker archive verified")
+    page.get_by_text("1 of 2 jobs").wait_for()
+    page.keyboard.press("Enter")
+    page.locator("#inspector[open]").wait_for()
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Clear filters").click()
     page.locator("#filter").select_option("shadow")
     page.locator("#content .job-button").press("Enter")
     page.locator("dialog[open]").get_by_text("If only this job transfers").wait_for()
@@ -127,7 +142,7 @@ def exercise(chrome, width):
     dialog.get_by_text("verified", exact=True).wait_for()
     # A previous asynchronous close event can arrive after reopening the inspector.
     page.evaluate("""() => new Promise(resolve => {
-        const dialog = document.querySelector("dialog");
+        const dialog = document.querySelector("#inspector");
         dialog.addEventListener("close", () => resolve(true), { once: true });
         dialog.close();
         document.querySelector("#content .job-button").click();
@@ -172,6 +187,30 @@ def exercise(chrome, width):
     dialog.wait_for()
     assert not dialog.locator("[data-action]").count()
     page.keyboard.press("Escape")
+    host = report["hosts"][0]
+    extra = {"unit": "monitor.service", "state": "failed", "managed": False, "timers": [],
+             "queue": {}, "systemd": {"Transient": "no"}}
+    exit_time = datetime.fromtimestamp(later - 90000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    host["jobs"].extend([extra, dict(extra, unit="once.service", systemd={
+        "Transient": "yes", "ExecMainExitTimestamp": exit_time}),
+        dict(extra, unit="scheduled.service", timers=host["jobs"][0]["timers"])])
+    page.locator("#refresh").click()
+    page.locator('nav a[href="#overview"]').click()
+    page.locator(".incident").get_by_text("scheduled.service").wait_for()
+    assert page.locator(".incident").count() == 1
+    assert page.locator(".signals strong").all_text_contents() == ["1", "1", "1"]
+    for key, unit in (("historical", "once.service"), ("infrastructure", "monitor.service"), ("recovered", UNIT)):
+        page.locator(f".signals button.{key}").click()
+        page.locator(".inventory .job-button", has_text=unit).wait_for()
+        assert page.locator(".inventory").count() == 1
+        page.locator('nav a[href="#overview"]').click()
+    page.locator(".summary .attention").click()
+    page.locator(".inventory .job-button").click()
+    page.locator("#inspector code", has_text="journalctl").wait_for()
+    assert not page.locator("#inspector [data-action]").count()
+    page.keyboard.press("Escape")
+    del host["jobs"][2:]
+    page.get_by_role("button", name="Clear filters").click()
     page.locator("#host").select_option("spare")
     page.get_by_text("No host reports available.").wait_for()
     if width in (390, 1366):

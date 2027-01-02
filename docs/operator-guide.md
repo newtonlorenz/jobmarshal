@@ -224,6 +224,18 @@ calendar and interval rules, triggers and queue decisions. GitHub Actions
 runs are read-only. An elapsed timer indicates that a request or job was
 triggered. JobMarshal reports the managed service's run result separately.
 
+Open **Needs attention** for current job failures, deferred work or uncertain
+outcomes. Host services without a timer have a separate **Infrastructure**
+list. **Historical** requires an unmanaged temporary service with no timer
+and a confirmed failure more than 24 hours ago. Unclear timestamps keep the
+warning visible. **Recovered** requires a later successful run after a failure
+in the last day. Managed jobs also require verified output. Open **Intelligence**
+for the original incidents and **Agents** for application checks. These views
+never clear systemd failures or change scheduling.
+
+Press `/` to find jobs by name, host, status or reason, then Enter to open
+the first match. Choose **Quick guide** for an explanation of the controls.
+
 Management is opt-in. The dashboard can queue a managed service, pause future
 starts and resume automatic admission. New timer requests still coalesce
 while paused. For a restricted session, pass `--manage --allow-action pause
